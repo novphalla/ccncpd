@@ -1,3 +1,8 @@
+<script context="module">
+    let enrollmentDashboardCache = null;
+    const ENROLLMENT_CACHE_TTL_MS = 120000;
+</script>
+
 <script>
     import { onMount } from 'svelte';
     import { slide } from 'svelte/transition';
@@ -7,16 +12,11 @@
     export let currentUser;
     export let courses = [];
 
-    const enrollmentFetchSize = 1000;
-    const enrollmentSelectColumns = `
-        *,
-        course:courses!course_enrollments_course_id_fkey(title),
-        member:users!course_enrollments_user_id_fkey(full_name, name_latin, phone_number, gender, profile_data, avatar_url),
-        approver:users!course_enrollments_approved_by_fkey(full_name, name_latin)
-    `;
-
     let enrollments = [];
+    let totalFiltered = 0;
+    let totalEnrollmentPages = 1;
     let loading = false;
+    let exporting = false;
     let setupNeeded = false;
     let errorMessage = '';
     let statusFilter = 'all';
@@ -43,8 +43,11 @@
     let manualBulkMessage = '';
     let manualAddLoading = false;
     let manualAddMode = 'approved';
+    let manualExistingByUserId = new Map();
     let coupons = [];
     let couponLoading = false;
+    let searchDebounceTimer;
+    let activeFetchId = 0;
     let couponForm = {
         code: '',
         description: '',
@@ -56,76 +59,25 @@
         expires_at: ''
     };
 
-    $: courseOptions = Array.from(
-        new Map(enrollments.map(row => [row.course_id, row.course?.title || 'មិនមានចំណងជើង'])).entries()
-    ).map(([id, title]) => ({ id, title }));
+    let enrollmentStats = { total: 0, pending: 0, approved: 0, registered: 0, rejected: 0, paid: 0 };
+    let filteredStats = { total: 0, pending: 0, approved: 0, registered: 0, rejected: 0, paid: 0 };
+    let enrollmentTabStats = { all: 0, pending: 0, approved: 0, rejected: 0, free: 0, paid: 0 };
+    let courseOptions = [];
+    let courseReportRows = [];
+    let demographicStats = { total: 0, gender: {}, position: {}, workplace: {}, province: {}, licenseStatus: {} };
+    let financeStats = { paidCount: 0, freeCount: 0, currencies: [] };
+    let courseFinanceRows = [];
+
     $: couponCourseOptions = courses?.length
         ? courses.map(course => ({ id: course.id, title: course.title }))
         : courseOptions;
     $: manualCourse = courses?.find(course => String(course.id) === String(manualCourseId));
 
-    $: enrollmentStats = {
-        total: enrollments.length,
-        pending: enrollments.filter(row => row.status === 'pending_payment' || row.payment_status === 'pending').length,
-        approved: enrollments.filter(row => row.status === 'approved').length,
-        registered: enrollments.filter(row => row.status === 'registered').length,
-        rejected: enrollments.filter(row => row.status === 'rejected').length,
-        paid: enrollments.filter(row => row.pricing_type === 'paid').length
-    };
-
-    $: filteredEnrollments = enrollments.filter(row => {
-        const statusMatches = statusFilter === 'all'
-            || (statusFilter === 'pending_payment' && (row.status === 'pending_payment' || row.payment_status === 'pending'))
-            || row.status === statusFilter
-            || row.payment_status === statusFilter;
-        const pricingMatches = pricingFilter === 'all'
-            || (pricingFilter === 'free' ? row.pricing_type !== 'paid' : row.pricing_type === pricingFilter);
-        const courseMatches = courseFilter === 'all' || row.course_id === courseFilter;
-        const registeredMatches = matchesRegisteredDate(row.registered_at);
-        const query = searchTerm.trim().toLowerCase();
-        const searchableText = [
-            row.member?.full_name,
-            row.member?.name_latin,
-            row.member?.phone_number,
-            row.course?.title,
-            row.status,
-            row.payment_status,
-            row.payment_note,
-            row.payment_reference
-        ].filter(Boolean).join(' ').toLowerCase();
-
-        return statusMatches && pricingMatches && courseMatches && registeredMatches && (!query || searchableText.includes(query));
-    });
-
-    $: filteredStats = {
-        total: filteredEnrollments.length,
-        pending: filteredEnrollments.filter(row => row.status === 'pending_payment' || row.payment_status === 'pending').length,
-        approved: filteredEnrollments.filter(row => row.status === 'approved').length,
-        registered: filteredEnrollments.filter(row => row.status === 'registered').length,
-        rejected: filteredEnrollments.filter(row => row.status === 'rejected').length,
-        paid: filteredEnrollments.filter(row => row.pricing_type === 'paid').length
-    };
-
-    $: courseReportRows = buildCourseReportRows(filteredEnrollments);
-    $: demographicStats = buildDemographicStats(filteredEnrollments);
-    $: financeStats = buildFinanceStats(filteredEnrollments);
-    $: courseFinanceRows = buildCourseFinanceRows(filteredEnrollments);
-    $: totalEnrollmentPages = Math.max(1, Math.ceil(filteredEnrollments.length / Number(enrollmentsPerPage)));
-    $: if (enrollmentPage > totalEnrollmentPages) enrollmentPage = totalEnrollmentPages;
-    $: paginatedEnrollments = filteredEnrollments.slice((enrollmentPage - 1) * Number(enrollmentsPerPage), enrollmentPage * Number(enrollmentsPerPage));
-    $: enrollmentPageStart = filteredEnrollments.length > 0 ? ((enrollmentPage - 1) * Number(enrollmentsPerPage)) + 1 : 0;
-    $: enrollmentPageEnd = Math.min(enrollmentPage * Number(enrollmentsPerPage), filteredEnrollments.length);
-    $: selectedEnrollments = enrollments.filter(row => selectedEnrollmentIds.has(row.id));
-    $: selectedCount = selectedEnrollments.length;
+    $: paginatedEnrollments = enrollments;
+    $: enrollmentPageStart = totalFiltered > 0 ? ((enrollmentPage - 1) * Number(enrollmentsPerPage)) + 1 : 0;
+    $: enrollmentPageEnd = Math.min(enrollmentPage * Number(enrollmentsPerPage), totalFiltered);
+    $: selectedCount = selectedEnrollmentIds.size;
     $: allPageSelected = paginatedEnrollments.length > 0 && paginatedEnrollments.every(row => selectedEnrollmentIds.has(row.id));
-    $: enrollmentTabStats = {
-        all: enrollments.length,
-        pending: enrollments.filter(row => row.status === 'pending_payment' || row.payment_status === 'pending').length,
-        approved: enrollments.filter(row => row.status === 'approved' || row.payment_status === 'approved').length,
-        rejected: enrollments.filter(row => row.status === 'rejected' || row.payment_status === 'rejected').length,
-        free: enrollments.filter(row => row.pricing_type !== 'paid').length,
-        paid: enrollments.filter(row => row.pricing_type === 'paid').length
-    };
     $: enrollmentTabs = [
         { key: 'all', label: 'All', count: enrollmentTabStats.all },
         { key: 'pending', label: 'Pending Payment', count: enrollmentTabStats.pending },
@@ -139,7 +91,7 @@
     $: manualBulkNewRows = manualBulkFoundRows.filter(row => !row.existingEnrollment);
 
     onMount(() => {
-        loadEnrollments();
+        loadEnrollments({ includeSummary: true });
         loadCoupons();
     });
 
@@ -153,49 +105,100 @@
         };
     }
 
-    async function loadEnrollments() {
+    function invalidateDashboardCache() {
+        enrollmentDashboardCache = null;
+    }
+
+    function buildFilterParams({ includeSummary = true, isExport = false, pageOverride = null } = {}) {
+        const params = new URLSearchParams();
+        if (statusFilter && statusFilter !== 'all') params.set('status', statusFilter);
+        if (pricingFilter && pricingFilter !== 'all') params.set('pricing', pricingFilter);
+        if (courseFilter && courseFilter !== 'all') params.set('course_id', courseFilter);
+        if (registeredFrom) params.set('from', new Date(`${registeredFrom}T00:00:00`).toISOString());
+        if (registeredTo) params.set('to', new Date(`${registeredTo}T23:59:59.999`).toISOString());
+        if (searchTerm.trim()) params.set('q', searchTerm.trim());
+        params.set('page', String(pageOverride ?? enrollmentPage));
+        params.set('page_size', String(enrollmentsPerPage));
+        if (!includeSummary) params.set('include_summary', '0');
+        if (isExport) params.set('export', '1');
+        return params;
+    }
+
+    function applyDashboardPayload(payload, includeSummary) {
+        enrollments = payload.rows || [];
+        totalFiltered = Number(payload.totalFiltered || 0);
+        totalEnrollmentPages = Math.max(1, Number(payload.totalPages || 1));
+        if (payload.page) enrollmentPage = Number(payload.page);
+
+        if (includeSummary) {
+            if (payload.enrollmentStats) enrollmentStats = payload.enrollmentStats;
+            if (payload.enrollmentTabStats) enrollmentTabStats = payload.enrollmentTabStats;
+            if (payload.filteredStats) filteredStats = payload.filteredStats;
+            if (payload.courseOptions) courseOptions = payload.courseOptions;
+            if (payload.courseReportRows) courseReportRows = payload.courseReportRows;
+            if (payload.demographicStats) demographicStats = payload.demographicStats;
+            if (payload.financeStats) financeStats = payload.financeStats;
+            if (payload.courseFinanceRows) courseFinanceRows = payload.courseFinanceRows;
+        }
+    }
+
+    async function loadEnrollments({ includeSummary = true, force = false } = {}) {
+        const params = buildFilterParams({ includeSummary });
+        const cacheKey = params.toString();
+
+        if (!force && includeSummary && enrollmentDashboardCache && enrollmentDashboardCache.key === cacheKey && (Date.now() - enrollmentDashboardCache.ts) < ENROLLMENT_CACHE_TTL_MS) {
+            setupNeeded = false;
+            errorMessage = '';
+            applyDashboardPayload(enrollmentDashboardCache.data, true);
+            return;
+        }
+
+        const fetchId = ++activeFetchId;
         loading = true;
         setupNeeded = false;
         errorMessage = '';
 
-        let data = [];
-        let error = null;
-        let expectedTotal = null;
-        let from = 0;
+        try {
+            const response = await fetch(`/api/admin/course-enrollments?${cacheKey}`, {
+                credentials: 'same-origin',
+                cache: 'no-store'
+            });
+            const payload = await response.json().catch(() => ({}));
+            if (fetchId !== activeFetchId) return;
 
-        while (true) {
-            const response = await supabase
-                .from('course_enrollments')
-                .select(enrollmentSelectColumns, { count: expectedTotal === null ? 'exact' : undefined })
-                .order('registered_at', { ascending: false })
-                .range(from, from + enrollmentFetchSize - 1);
-
-            if (response.error) {
-                error = response.error;
-                break;
-            }
-
-            if (expectedTotal === null) expectedTotal = response.count ?? null;
-
-            const batch = response.data || [];
-            data = [...data, ...batch];
-
-            if (batch.length < enrollmentFetchSize || (expectedTotal !== null && data.length >= expectedTotal)) break;
-            from += enrollmentFetchSize;
-        }
-
-        if (error) {
-            if (error.code === '42P01' || error.code === 'PGRST205') {
-                setupNeeded = true;
+            if (!response.ok) {
+                if (payload.setupNeeded || payload.code === '42P01' || payload.code === 'PGRST205') {
+                    setupNeeded = true;
+                } else {
+                    errorMessage = payload.error || 'មិនអាចទាញទិន្នន័យការចុះឈ្មោះបានទេ។';
+                }
+                enrollments = [];
+                totalFiltered = 0;
+                totalEnrollmentPages = 1;
             } else {
-                errorMessage = error.message;
+                applyDashboardPayload(payload, includeSummary);
+                if (includeSummary) {
+                    enrollmentDashboardCache = { key: cacheKey, data: payload, ts: Date.now() };
+                }
             }
+        } catch (err) {
+            if (fetchId !== activeFetchId) return;
+            errorMessage = err?.message || 'មិនអាចទាញទិន្នន័យការចុះឈ្មោះបានទេ។';
             enrollments = [];
-        } else {
-            enrollments = data || [];
+        } finally {
+            if (fetchId === activeFetchId) loading = false;
         }
+    }
 
-        loading = false;
+    async function fetchAllFilteredForExport() {
+        const params = buildFilterParams({ includeSummary: false, isExport: true });
+        const response = await fetch(`/api/admin/course-enrollments?${params.toString()}`, {
+            credentials: 'same-origin',
+            cache: 'no-store'
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || 'មិនអាចទាញទិន្នន័យ Export បានទេ។');
+        return payload.rows || [];
     }
 
     async function updateEnrollment(row, status) {
@@ -223,7 +226,8 @@
             .eq('id', row.id);
 
         if (error) return alert('Error: ' + error.message);
-        await loadEnrollments();
+        invalidateDashboardCache();
+        await loadEnrollments({ includeSummary: true, force: true });
         if (proofPreviewEnrollment?.id === row.id) closeProofPreview();
     }
 
@@ -246,7 +250,8 @@
             .eq('id', row.id);
 
         if (error) return alert('Error: ' + error.message);
-        await loadEnrollments();
+        invalidateDashboardCache();
+        await loadEnrollments({ includeSummary: true, force: true });
     }
 
     function toggleEnrollmentSelection(id) {
@@ -258,8 +263,26 @@
         selectedEnrollmentIds = new Set(selectedEnrollmentIds);
     }
 
-    function resetEnrollmentPage() {
+    function resetEnrollmentPageAndReload(includeSummary = true) {
         enrollmentPage = 1;
+        loadEnrollments({ includeSummary });
+    }
+
+    function scheduleSearchReload() {
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(() => resetEnrollmentPageAndReload(true), 300);
+    }
+
+    function changePage(nextPage) {
+        const clamped = Math.max(1, Math.min(totalEnrollmentPages, Number(nextPage || 1)));
+        if (clamped === enrollmentPage) return;
+        enrollmentPage = clamped;
+        loadEnrollments({ includeSummary: false });
+    }
+
+    function changePerPage() {
+        enrollmentPage = 1;
+        loadEnrollments({ includeSummary: false });
     }
 
     function setEnrollmentTab(tab) {
@@ -283,36 +306,21 @@
             statusFilter = 'all';
             pricingFilter = 'all';
         }
-        resetEnrollmentPage();
+        resetEnrollmentPageAndReload(true);
     }
 
     function markCustomEnrollmentFilter() {
         activeEnrollmentTab = 'custom';
-        resetEnrollmentPage();
+        resetEnrollmentPageAndReload(true);
     }
 
     function clearEnrollmentFilters() {
+        clearTimeout(searchDebounceTimer);
         searchTerm = '';
         courseFilter = 'all';
         registeredFrom = '';
         registeredTo = '';
         setEnrollmentTab('all');
-    }
-
-    function matchesRegisteredDate(value) {
-        if (!registeredFrom && !registeredTo) return true;
-        if (!value) return false;
-        const registeredAt = new Date(value);
-        if (Number.isNaN(registeredAt.getTime())) return false;
-        if (registeredFrom) {
-            const from = new Date(`${registeredFrom}T00:00:00`);
-            if (registeredAt < from) return false;
-        }
-        if (registeredTo) {
-            const to = new Date(`${registeredTo}T23:59:59.999`);
-            if (registeredAt > to) return false;
-        }
-        return true;
     }
 
     function toggleCurrentPageSelection() {
@@ -329,7 +337,7 @@
     }
 
     async function bulkUpdateEnrollments(status) {
-        const ids = selectedEnrollments.map(row => row.id);
+        const ids = Array.from(selectedEnrollmentIds);
         if (ids.length === 0) return;
 
         const label = status === 'approved' ? 'approve' : 'reject';
@@ -362,7 +370,8 @@
         bulkLoading = false;
         if (error) return alert('Error: ' + error.message);
         clearSelection();
-        await loadEnrollments();
+        invalidateDashboardCache();
+        await loadEnrollments({ includeSummary: true, force: true });
     }
 
     async function deleteEnrollment(row) {
@@ -378,11 +387,12 @@
         if (error) return alert('Error: ' + error.message);
         selectedEnrollmentIds.delete(row.id);
         selectedEnrollmentIds = new Set(selectedEnrollmentIds);
-        enrollments = enrollments.filter(item => item.id !== row.id);
+        invalidateDashboardCache();
+        await loadEnrollments({ includeSummary: true, force: true });
     }
 
     async function bulkDeleteEnrollments() {
-        const ids = selectedEnrollments.map(row => row.id);
+        const ids = Array.from(selectedEnrollmentIds);
         if (ids.length === 0) return;
         if (!confirm(`តើអ្នកពិតជាចង់លុបការចុះឈ្មោះចំនួន ${ids.length} មែនទេ?\n\nការលុបនេះមិនលុបគណនីសមាជិក ឬវគ្គសិក្សាទេ។`)) return;
 
@@ -395,7 +405,28 @@
         bulkLoading = false;
         if (error) return alert('Error: ' + error.message);
         clearSelection();
-        enrollments = enrollments.filter(row => !ids.includes(row.id));
+        invalidateDashboardCache();
+        await loadEnrollments({ includeSummary: true, force: true });
+    }
+
+    async function refreshManualExistingMap(users) {
+        const nextMap = new Map();
+        const userIds = Array.from(new Set((users || []).map(u => u?.id).filter(Boolean)));
+        if (!manualCourse?.id || userIds.length === 0) {
+            manualExistingByUserId = nextMap;
+            return nextMap;
+        }
+        for (let i = 0; i < userIds.length; i += 200) {
+            const chunk = userIds.slice(i, i + 200);
+            const { data } = await supabase
+                .from('course_enrollments')
+                .select('id, course_id, user_id, status, payment_status')
+                .eq('course_id', manualCourse.id)
+                .in('user_id', chunk);
+            (data || []).forEach(row => nextMap.set(String(row.user_id), row));
+        }
+        manualExistingByUserId = nextMap;
+        return nextMap;
     }
 
     async function searchManualUsers() {
@@ -410,9 +441,13 @@
             .or(`full_name.ilike.%${query}%,name_latin.ilike.%${query}%,phone_number.ilike.%${query}%`)
             .limit(10);
 
-        manualAddLoading = false;
-        if (error) return alert('Error: ' + error.message);
+        if (error) {
+            manualAddLoading = false;
+            return alert('Error: ' + error.message);
+        }
         manualUserResults = data || [];
+        await refreshManualExistingMap(manualUserResults);
+        manualAddLoading = false;
     }
 
     function normalizeKhmerDigits(value) {
@@ -433,10 +468,9 @@
 
     function existingManualEnrollmentForUser(user) {
         if (!manualCourse?.id || !user?.id) return null;
-        return enrollments.find(row =>
-            String(row.course_id) === String(manualCourse.id)
-            && String(row.user_id) === String(user.id)
-        ) || null;
+        return manualExistingByUserId.get(String(user.id))
+            || enrollments.find(row => String(row.course_id) === String(manualCourse.id) && String(row.user_id) === String(user.id))
+            || null;
     }
 
     function manualEnrollmentStateText(enrollment) {
@@ -501,7 +535,8 @@
         );
         manualUserSearch = '';
         manualUserResults = [];
-        await loadEnrollments();
+        invalidateDashboardCache();
+        await loadEnrollments({ includeSummary: true, force: true });
     }
 
     function parseManualBulkEntries() {
@@ -576,6 +611,7 @@
         }
 
         const uniqueUsers = Array.from(new Map(foundUsers.map(user => [user.id, user])).values());
+        const existingMap = await refreshManualExistingMap(uniqueUsers);
         const usedUserIds = new Set();
         manualBulkMatches = entries.map(entry => {
             const matches = uniqueUsers.filter(user => userMatchesBulkLookup(user, entry.lookup));
@@ -586,7 +622,7 @@
                 ...entry,
                 user,
                 duplicateUser,
-                existingEnrollment: user ? existingManualEnrollmentForUser(user) : null,
+                existingEnrollment: user ? (existingMap.get(String(user.id)) || null) : null,
                 alternatives: matches.filter(candidate => candidate.id !== user?.id).slice(0, 3)
             };
         });
@@ -627,7 +663,8 @@
         if (error) return alert('Error: ' + error.message);
 
         manualBulkMessage = `រួចរាល់: បន្ថែមថ្មី ${newCount} នាក់ · ធ្វើបច្ចុប្បន្នភាព ${existingCount} នាក់ ក្នុងវគ្គ "${manualCourse.title}"។`;
-        await loadEnrollments();
+        invalidateDashboardCache();
+        await loadEnrollments({ includeSummary: true, force: true });
     }
 
     async function loadCoupons() {
@@ -934,34 +971,42 @@
         URL.revokeObjectURL(url);
     }
 
-    function exportEnrollmentReportCsv() {
-        const headers = [
-            'ល.រ', 'ឈ្មោះ', 'ឈ្មោះឡាតាំង', 'លេខទូរស័ព្ទ', 'ភេទ', 'តួនាទី', 'កន្លែងធ្វើការ', 'រាជធានី/ខេត្ត',
-            'វគ្គសិក្សា', 'ប្រភេទតម្លៃ', 'តម្លៃ', 'រូបិយប័ណ្ណ', 'Payment Status', 'Payment Reference', 'Payment Proof', 'ស្ថានភាព', 'ថ្ងៃចុះឈ្មោះ', 'ថ្ងៃ Approve', 'Admin Approve'
-        ];
-        const rows = filteredEnrollments.map((row, index) => [
-            index + 1,
-            memberName(row),
-            row.member?.name_latin || '',
-            row.member?.phone_number || '',
-            row.member?.gender || '',
-            row.member?.profile_data?.position || '',
-            row.member?.profile_data?.workplace || '',
-            row.member?.profile_data?.province || '',
-            row.course?.title || '',
-            row.pricing_type || '',
-            row.price || 0,
-            row.currency || '',
-            row.payment_status || '',
-            row.payment_reference || '',
-            row.payment_proof_url || '',
-            statusLabel(row),
-            formatDate(row.registered_at),
-            formatDate(row.approved_at),
-            row.approver?.full_name || row.approver?.name_latin || ''
-        ]);
+    async function exportEnrollmentReportCsv() {
+        exporting = true;
+        try {
+            const allRows = await fetchAllFilteredForExport();
+            const headers = [
+                'ល.រ', 'ឈ្មោះ', 'ឈ្មោះឡាតាំង', 'លេខទូរស័ព្ទ', 'ភេទ', 'តួនាទី', 'កន្លែងធ្វើការ', 'រាជធានី/ខេត្ត',
+                'វគ្គសិក្សា', 'ប្រភេទតម្លៃ', 'តម្លៃ', 'រូបិយប័ណ្ណ', 'Payment Status', 'Payment Reference', 'Payment Proof', 'ស្ថានភាព', 'ថ្ងៃចុះឈ្មោះ', 'ថ្ងៃ Approve', 'Admin Approve'
+            ];
+            const rows = allRows.map((row, index) => [
+                index + 1,
+                memberName(row),
+                row.member?.name_latin || '',
+                row.member?.phone_number || '',
+                row.member?.gender || '',
+                row.member?.profile_data?.position || '',
+                row.member?.profile_data?.workplace || '',
+                row.member?.profile_data?.province || '',
+                row.course?.title || '',
+                row.pricing_type || '',
+                row.price || 0,
+                row.currency || '',
+                row.payment_status || '',
+                row.payment_reference || '',
+                row.payment_proof_url || '',
+                statusLabel(row),
+                formatDate(row.registered_at),
+                formatDate(row.approved_at),
+                row.approver?.full_name || row.approver?.name_latin || ''
+            ]);
 
-        downloadCsv(`course_enrollments_${new Date().toISOString().split('T')[0]}.csv`, headers, rows);
+            downloadCsv(`course_enrollments_${new Date().toISOString().split('T')[0]}.csv`, headers, rows);
+        } catch (err) {
+            alert(err?.message || 'មិនអាច Export បានទេ');
+        } finally {
+            exporting = false;
+        }
     }
 
     function exportCourseSummaryCsv() {
@@ -1055,9 +1100,20 @@
             .replace(/'/g, '&#039;');
     }
 
-    function printEnrollmentReport() {
+    async function printEnrollmentReport() {
         const printWindow = window.open('', '_blank');
         if (!printWindow) return alert('មិនអាចបើកផ្ទាំង print បានទេ។ សូមអនុញ្ញាត pop-up ក្នុង browser។');
+
+        exporting = true;
+        let allRows = [];
+        try {
+            allRows = await fetchAllFilteredForExport();
+        } catch (err) {
+            exporting = false;
+            printWindow.close();
+            return alert(err?.message || 'មិនអាចទាញទិន្នន័យ Print បានទេ');
+        }
+        exporting = false;
 
         const generatedAt = new Date().toLocaleString('km-KH');
         const filterText = [
@@ -1079,7 +1135,7 @@
             </tr>
         `).join('');
 
-        const detailRows = filteredEnrollments.map((row, index) => `
+        const detailRows = allRows.map((row, index) => `
             <tr>
                 <td>${index + 1}</td>
                 <td>
@@ -1342,7 +1398,7 @@
             </div>
 
             <div class="flex flex-col sm:flex-row gap-2">
-                <button class="btn btn-outline" on:click={loadEnrollments} disabled={loading}>
+                <button class="btn btn-outline" on:click={() => { invalidateDashboardCache(); loadEnrollments({ includeSummary: true, force: true }); }} disabled={loading || exporting}>
                     {#if loading}
                         <span class="loading loading-spinner loading-sm"></span>
                     {:else}
@@ -1350,11 +1406,15 @@
                     {/if}
                     Refresh
                 </button>
-                <button class="btn btn-success text-white" on:click={exportEnrollmentReportCsv} disabled={filteredEnrollments.length === 0 || loading}>
-                    <DownloadIcon class="w-4 h-4" />
+                <button class="btn btn-success text-white" on:click={exportEnrollmentReportCsv} disabled={totalFiltered === 0 || loading || exporting}>
+                    {#if exporting}
+                        <span class="loading loading-spinner loading-xs"></span>
+                    {:else}
+                        <DownloadIcon class="w-4 h-4" />
+                    {/if}
                     Excel
                 </button>
-                <button class="btn btn-warning text-white" on:click={printEnrollmentReport} disabled={filteredEnrollments.length === 0 || loading}>
+                <button class="btn btn-warning text-white" on:click={printEnrollmentReport} disabled={totalFiltered === 0 || loading || exporting}>
                     <PrinterIcon class="w-4 h-4" />
                     PDF
                 </button>
@@ -1760,7 +1820,7 @@
                             <DownloadIcon class="w-4 h-4" />
                             Summary Excel
                         </button>
-                        <button class="btn btn-sm btn-outline btn-warning" on:click={printEnrollmentReport} disabled={filteredEnrollments.length === 0 || loading}>
+                        <button class="btn btn-sm btn-outline btn-warning" on:click={printEnrollmentReport} disabled={totalFiltered === 0 || loading || exporting}>
                             <PrinterIcon class="w-4 h-4" />
                             Print/PDF
                         </button>
@@ -1831,7 +1891,7 @@
                             <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                                 <div class="form-control">
                                     <label class="label py-1"><span class="label-text font-bold text-gray-700">ជ្រើសវគ្គសិក្សា</span></label>
-                                    <select bind:value={manualCourseId} class="select select-bordered bg-white">
+                                    <select bind:value={manualCourseId} on:change={() => { refreshManualExistingMap(manualUserResults); if (manualBulkMatches.length) previewManualBulkUsers(); }} class="select select-bordered bg-white">
                                         <option value="">-- ជ្រើសវគ្គ --</option>
                                         {#each courses as course}
                                             <option value={course.id}>{course.title}</option>
@@ -1958,7 +2018,7 @@
                 <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[minmax(0,1.4fr)_180px_150px_180px_180px_120px] gap-3">
                     <label class="input input-bordered bg-white flex items-center gap-2">
                         <SearchIcon class="w-4 h-4 text-gray-400" />
-                        <input bind:value={searchTerm} on:input={resetEnrollmentPage} type="text" class="grow" placeholder="ស្វែងរកឈ្មោះ លេខទូរស័ព្ទ ឬវគ្គ..." />
+                        <input bind:value={searchTerm} on:input={scheduleSearchReload} type="text" class="grow" placeholder="ស្វែងរកឈ្មោះ លេខទូរស័ព្ទ ឬវគ្គ..." />
                     </label>
                     <select bind:value={statusFilter} on:change={markCustomEnrollmentFilter} class="select select-bordered bg-white">
                         <option value="all">ស្ថានភាពទាំងអស់</option>
@@ -1973,12 +2033,12 @@
                         <option value="free">Free</option>
                         <option value="paid">Paid</option>
                     </select>
-                    <input type="date" bind:value={registeredFrom} on:change={resetEnrollmentPage} class="input input-bordered bg-white" title="ចាប់ពីថ្ងៃចុះឈ្មោះ" />
-                    <input type="date" bind:value={registeredTo} on:change={resetEnrollmentPage} class="input input-bordered bg-white" title="ដល់ថ្ងៃចុះឈ្មោះ" />
+                    <input type="date" bind:value={registeredFrom} on:change={() => resetEnrollmentPageAndReload(true)} class="input input-bordered bg-white" title="ចាប់ពីថ្ងៃចុះឈ្មោះ" />
+                    <input type="date" bind:value={registeredTo} on:change={() => resetEnrollmentPageAndReload(true)} class="input input-bordered bg-white" title="ដល់ថ្ងៃចុះឈ្មោះ" />
                     <button class="btn btn-outline" on:click={clearEnrollmentFilters} disabled={loading}>
                         Clear
                     </button>
-                    <select bind:value={courseFilter} on:change={resetEnrollmentPage} class="select select-bordered bg-white md:col-span-2 xl:col-span-6">
+                    <select bind:value={courseFilter} on:change={() => resetEnrollmentPageAndReload(true)} class="select select-bordered bg-white md:col-span-2 xl:col-span-6">
                         <option value="all">វគ្គទាំងអស់</option>
                         {#each courseOptions as course}
                             <option value={course.id}>{course.title}</option>
@@ -1992,7 +2052,7 @@
                     <span class="loading loading-spinner loading-md text-primary"></span>
                     <div class="text-sm mt-3">កំពុងផ្ទុក...</div>
                 </div>
-            {:else if filteredEnrollments.length === 0}
+            {:else if totalFiltered === 0}
                 <div class="py-14 text-center text-gray-400">
                     <UsersIcon class="w-10 h-10 mx-auto mb-3 opacity-40" />
                     <div class="font-medium">មិនទាន់មានការចុះឈ្មោះតាម filter នេះទេ</div>
@@ -2149,16 +2209,16 @@
                 </div>
                 <div class="flex flex-col md:flex-row justify-between items-center gap-4 p-4 border-t border-base-300 bg-white">
                     <div class="text-sm text-gray-500">
-                        បង្ហាញ {enrollmentPageStart} ដល់ {enrollmentPageEnd} នៃ {filteredEnrollments.length}
+                        បង្ហាញ {enrollmentPageStart} ដល់ {enrollmentPageEnd} នៃ {totalFiltered}
                     </div>
                     <div class="join">
-                        <button class="join-item btn btn-sm btn-outline" disabled={enrollmentPage <= 1} on:click={() => enrollmentPage = 1}>«</button>
-                        <button class="join-item btn btn-sm btn-outline" disabled={enrollmentPage <= 1} on:click={() => enrollmentPage--}>‹</button>
+                        <button class="join-item btn btn-sm btn-outline" disabled={enrollmentPage <= 1 || loading} on:click={() => changePage(1)}>«</button>
+                        <button class="join-item btn btn-sm btn-outline" disabled={enrollmentPage <= 1 || loading} on:click={() => changePage(enrollmentPage - 1)}>‹</button>
                         <button class="join-item btn btn-sm btn-ghost">ទំព័រ {enrollmentPage} / {totalEnrollmentPages}</button>
-                        <button class="join-item btn btn-sm btn-outline" disabled={enrollmentPage >= totalEnrollmentPages} on:click={() => enrollmentPage++}>›</button>
-                        <button class="join-item btn btn-sm btn-outline" disabled={enrollmentPage >= totalEnrollmentPages} on:click={() => enrollmentPage = totalEnrollmentPages}>»</button>
+                        <button class="join-item btn btn-sm btn-outline" disabled={enrollmentPage >= totalEnrollmentPages || loading} on:click={() => changePage(enrollmentPage + 1)}>›</button>
+                        <button class="join-item btn btn-sm btn-outline" disabled={enrollmentPage >= totalEnrollmentPages || loading} on:click={() => changePage(totalEnrollmentPages)}>»</button>
                     </div>
-                    <select bind:value={enrollmentsPerPage} on:change={() => enrollmentPage = 1} class="select select-bordered select-sm bg-white">
+                    <select bind:value={enrollmentsPerPage} on:change={changePerPage} class="select select-bordered select-sm bg-white">
                         <option value={10}>10 / ទំព័រ</option>
                         <option value={20}>20 / ទំព័រ</option>
                         <option value={50}>50 / ទំព័រ</option>
