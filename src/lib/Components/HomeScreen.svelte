@@ -51,7 +51,12 @@
     let discussionUnreadByCourse = {};
     let discussionUnreadByLesson = {};
     let lessonNotificationCount = 0;
+    let systemNotificationCount = 0;
     let showLessonNotifications = false;
+    let notificationRefreshTick = 0;
+    let notificationChannel = null;
+    let systemNotificationChannel = null;
+    let subscribedNotifUserId = null;
     let privateChatUnreadCount = 0;
     let showPrivateChat = false;
     let discussionFocusCommentId = null;
@@ -133,8 +138,55 @@
             clearInterval(discussionInterval);
             clearInterval(notificationInterval);
             clearInterval(chatInterval);
+            if (notificationChannel && supabase) {
+                supabase.removeChannel(notificationChannel).catch(() => {});
+                notificationChannel = null;
+            }
+            if (systemNotificationChannel && supabase) {
+                supabase.removeChannel(systemNotificationChannel).catch(() => {});
+                systemNotificationChannel = null;
+            }
         };
     });
+
+    function syncNotificationRealtime(userId) {
+        if (notificationChannel && supabase) {
+            supabase.removeChannel(notificationChannel).catch(() => {});
+            notificationChannel = null;
+        }
+        if (systemNotificationChannel && supabase) {
+            supabase.removeChannel(systemNotificationChannel).catch(() => {});
+            systemNotificationChannel = null;
+        }
+        if (!userId || !supabase) return;
+        notificationChannel = supabase
+            .channel(`lesson-notifications:${userId}`, { config: { private: false } })
+            .on('broadcast', { event: 'notify' }, () => {
+                loadLessonNotificationCount();
+                notificationRefreshTick += 1;
+            })
+            .subscribe();
+        systemNotificationChannel = supabase
+            .channel('system-notifications', { config: { private: false } })
+            .on('broadcast', { event: 'system_notify' }, () => {
+                loadLessonNotificationCount();
+                notificationRefreshTick += 1;
+            })
+            .subscribe();
+    }
+
+    $: if (currentUser?.id && currentUser.id !== subscribedNotifUserId) {
+        subscribedNotifUserId = currentUser.id;
+        loadLessonNotificationCount();
+        loadPrivateChatCount();
+        syncNotificationRealtime(currentUser.id);
+    } else if (!currentUser?.id && subscribedNotifUserId) {
+        subscribedNotifUserId = null;
+        lessonNotificationCount = 0;
+        systemNotificationCount = 0;
+        privateChatUnreadCount = 0;
+        syncNotificationRealtime(null);
+    }
 
     $: if (currentUser?.id && currentUser.id !== enrollmentUserId) {
         loadCourseEnrollments();
@@ -900,17 +952,23 @@
     async function loadLessonNotificationCount() {
         if (!currentUser?.id) {
             lessonNotificationCount = 0;
+            systemNotificationCount = 0;
             return;
         }
 
         try {
-            const response = await fetch('/api/lesson-notifications?count_only=1', {
-                credentials: 'same-origin',
-                cache: 'no-store'
-            });
-            if (!response.ok) return;
-            const payload = await response.json();
-            lessonNotificationCount = Number(payload.unread_count) || 0;
+            const [lessonRes, systemRes] = await Promise.all([
+                fetch('/api/lesson-notifications?count_only=1', { credentials: 'same-origin', cache: 'no-store' }),
+                fetch('/api/system-notifications?count_only=1', { credentials: 'same-origin', cache: 'no-store' })
+            ]);
+            if (lessonRes.ok) {
+                const payload = await lessonRes.json();
+                lessonNotificationCount = Number(payload.unread_count) || 0;
+            }
+            if (systemRes.ok) {
+                const payload = await systemRes.json();
+                systemNotificationCount = Number(payload.unread_count) || 0;
+            }
         } catch (error) {
             console.warn('Unable to load lesson notification count:', error);
         }
@@ -1156,9 +1214,9 @@
                         <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"></path>
                         <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
                     </svg>
-                    {#if lessonNotificationCount + unreadCount > 0}
+                    {#if lessonNotificationCount + systemNotificationCount + unreadCount > 0}
                         <span class="absolute -right-2 -top-2 grid h-5 min-w-5 place-items-center rounded-full border-2 border-blue-50 bg-red-600 px-1 text-[10px] font-black text-white">
-                            {lessonNotificationCount + unreadCount > 99 ? '99+' : lessonNotificationCount + unreadCount}
+                            {lessonNotificationCount + systemNotificationCount + unreadCount > 99 ? '99+' : lessonNotificationCount + systemNotificationCount + unreadCount}
                         </span>
                     {/if}
                 </button>
@@ -1693,8 +1751,12 @@
 
 <LessonNotifications
     open={showLessonNotifications}
+    {supabase}
+    {currentUser}
+    refreshTrigger={notificationRefreshTick}
     on:close={() => showLessonNotifications = false}
     on:count={(event) => lessonNotificationCount = event.detail}
+    on:systemCount={(event) => systemNotificationCount = event.detail}
     on:openDiscussion={openNotificationDiscussion}
 />
 

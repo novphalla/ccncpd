@@ -1,13 +1,12 @@
 import { json as kitJson } from '@sveltejs/kit';
 import { createClient } from '@supabase/supabase-js';
-import { PUBLIC_SUPABASE_URL } from '$env/static/public';
 import { env } from '$env/dynamic/private';
-import { getRequestUserId } from '$lib/server/requestAuth';
+import { getRequestUserId, supabaseServerUrl } from '$lib/server/requestAuth';
 
 function serviceClient(platform) {
     const serviceKey = platform?.env?.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SERVICE_ROLE_KEY;
     if (!serviceKey) return null;
-    return createClient(PUBLIC_SUPABASE_URL, serviceKey, {
+    return createClient(supabaseServerUrl(platform), serviceKey, {
         auth: { persistSession: false, autoRefreshToken: false }
     });
 }

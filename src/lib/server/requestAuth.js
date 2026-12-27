@@ -11,10 +11,14 @@ function serviceKey(platform) {
     return platform?.env?.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SERVICE_ROLE_KEY;
 }
 
+export function supabaseServerUrl(platform) {
+    return platform?.env?.SUPABASE_INTERNAL_URL || env.SUPABASE_INTERNAL_URL || PUBLIC_SUPABASE_URL;
+}
+
 export function serviceClient(platform) {
     const key = serviceKey(platform);
     if (!key) return null;
-    return createClient(PUBLIC_SUPABASE_URL, key, {
+    return createClient(supabaseServerUrl(platform), key, {
         auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
     });
 }

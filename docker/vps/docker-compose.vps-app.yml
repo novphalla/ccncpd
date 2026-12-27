@@ -1,0 +1,19 @@
+services:
+  # Bind app port to localhost only on VPS; public HTTPS traffic enters through Caddy
+  ccn-cpd:
+    ports: !override
+      - "127.0.0.1:${APP_PORT:-3000}:3000"
+
+  caddy:
+    depends_on:
+      api-gw:
+        condition: service_healthy
+      ccn-cpd:
+        condition: service_started
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:?Set APP_DOMAIN in docker/.env (e.g. app.ccncpd.com)}
+      API_DOMAIN: ${API_DOMAIN:?Set API_DOMAIN in docker/.env (e.g. api.ccncpd.com)}
+    volumes:
+      - ./vps/Caddyfile.full:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config

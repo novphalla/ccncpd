@@ -17,8 +17,10 @@
     import SystemAdminManagement from '$lib/Components/admin/SystemAdminManagement.svelte';
     import ActivityLogs from '$lib/Components/admin/ActivityLogs.svelte';
     import LessonCommentModeration from '$lib/Components/admin/LessonCommentModeration.svelte';
+    import RegionalReportManagement from '$lib/Components/admin/RegionalReportManagement.svelte';
     import UserProfileViewer from '$lib/Components/admin/UserProfileViewer.svelte';
     import ToastNotification from '$lib/Components/ToastNotification.svelte';
+    import Notifications from '../../../routes/Notifications.svelte';
     import { PUBLIC_R2_PUBLIC_URL } from '$env/static/public';
     import { handleUpload } from '$lib/utils';
     
@@ -40,9 +42,21 @@
 
     const dispatch = createEventDispatcher();
     let isLocal = false;
+    let pendingCommentReports = 0;
+    let pendingChatReports = 0;
 
-    onMount(() => {
+    onMount(async () => {
         isLocal = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+        if (['owner', 'admin'].includes(currentUser?.role)) {
+            try {
+                const res = await fetch('/api/admin/private-chat-reports?counts_only=1', { credentials: 'same-origin', cache: 'no-store' });
+                const data = await res.json().catch(() => ({}));
+                if (res.ok) {
+                    pendingCommentReports = data.pending_comment_reports || 0;
+                    pendingChatReports = data.pending_chat_reports || 0;
+                }
+            } catch {}
+        }
     });
 
     function closeAdmin() {
@@ -165,7 +179,10 @@
         trash: 'ធុងសំរាម',
         system_admins: 'គ្រប់គ្រង Admin',
         activity_logs: 'កំណត់ត្រាសកម្មភាព',
-        discussion_moderation: 'គ្រប់គ្រង Comment និង Report'
+        discussion_moderation: 'គ្រប់គ្រង Comment និង Report',
+        chat_reports: 'គ្រប់គ្រង Report ក្នុង Private Chat',
+        regional_reports: 'របាយការណ៍តាមខេត្ត និងមន្ទីរពេទ្យ',
+        notifications: 'ផ្ញើការជូនដំណឹង / ប្រកាស'
     };
 
     $: adminSections = [
@@ -177,6 +194,7 @@
                 { tab: 'meetings', label: 'Course Schedule', note: 'ថ្ងៃរៀន និង Zoom/Meet ក្នុងវគ្គ', tone: 'purple', icon: 'calendar' },
                 { tab: 'registrations', label: 'Registrations', note: 'អ្នកចុះឈ្មោះ និងវត្តមាន', tone: 'indigo', icon: 'users' },
                 { tab: 'quiz_results', label: 'Results', note: 'លទ្ធផលប្រឡង និងស្ថានភាពជាប់', tone: 'green', icon: 'check' },
+                { tab: 'regional_reports', label: 'Province & Hospital Reports', note: 'របាយការណ៍តាមខេត្ត/មន្ទីរពេទ្យ & Excel', tone: 'teal', icon: 'map', adminOnly: true },
                 { tab: 'forms', label: 'Evaluation Forms', note: 'Form វាយតម្លៃក្រោយជាប់', tone: 'blue', icon: 'form' },
                 { action: 'openCertGen', label: 'Certificates', note: 'បង្កើតលិខិតបញ្ជាក់ពី Excel', tone: 'cyan', icon: 'certificate' }
             ]
@@ -187,7 +205,9 @@
             items: [
                 { tab: 'courses', label: 'Course Library', note: 'មាតិកា PDF/Video និង Quiz', tone: 'amber', icon: 'book' },
                 { tab: 'forms', label: 'Forms Library', note: 'បែបបទចុះឈ្មោះ និងវាយតម្លៃ', tone: 'blue', icon: 'form' },
-                { tab: 'discussion_moderation', label: 'Comment & Chat Reports', note: 'ពិនិត្យ Comment និង Private Chat ដែលបាន report', tone: 'red', icon: 'flag', adminOnly: true },
+                { tab: 'discussion_moderation', label: 'Comment Reports', note: 'ពិនិត្យ Comment ដែលបាន report', tone: 'amber', icon: 'flag', badge: pendingCommentReports, adminOnly: true },
+                { tab: 'chat_reports', label: 'Private Chat Reports', note: 'ពិនិត្យ និង Block អ្នកបំពានក្នុង Chat', tone: 'red', icon: 'flag', badge: pendingChatReports, adminOnly: true },
+                { tab: 'notifications', label: 'Announcements & Push', note: 'ផ្ញើប្រកាសទូទៅ និង Web Push', tone: 'indigo', icon: 'flag', adminOnly: true },
                 { tab: 'storage', label: 'Storage', note: 'រូបភាព PDF Video និង assets', tone: 'pink', icon: 'storage' }
             ]
         },
@@ -352,14 +372,21 @@
                                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.6" stroke="currentColor" class="w-6 h-6"><path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
                                     {:else if item.icon === 'flag'}
                                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.6" stroke="currentColor" class="w-6 h-6"><path stroke-linecap="round" stroke-linejoin="round" d="M3.75 3v18m0-15.75h13.5l-1.5 3 1.5 3H3.75" /></svg>
+                                    {:else if item.icon === 'map'}
+                                        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.6" stroke="currentColor" class="w-6 h-6"><path stroke-linecap="round" stroke-linejoin="round" d="M15 10.5a3 3 0 11-6 0 3 3 0 016 0z" /><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 10.5c0 7.142-7.5 11.25-7.5 11.25S4.5 17.642 4.5 10.5a7.5 7.5 0 1115 0z" /></svg>
                                     {:else if item.icon === 'settings'}
                                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.6" stroke="currentColor" class="w-6 h-6"><path stroke-linecap="round" stroke-linejoin="round" d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.324.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 011.37.49l1.296 2.247a1.125 1.125 0 01-.26 1.431l-1.003.827c-.293.24-.438.613-.431.992a6.759 6.759 0 010 .255c-.007.378.138.75.43.99l1.005.828c.424.35.534.954.26 1.43l-1.298 2.247a1.125 1.125 0 01-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.57 6.57 0 01-.22.128c-.331.183-.581.495-.644.869l-.213 1.28c-.09.543-.56.941-1.11.941h-2.594c-.55 0-1.02-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 01-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 01-1.369-.49l-1.297-2.247a1.125 1.125 0 01.26-1.431l1.004-.827c.292-.24.437-.613.43-.992a6.932 6.932 0 010-.255c.007-.378-.138-.75-.43-.99l-1.004-.828a1.125 1.125 0 01-.26-1.43l1.297-2.247a1.125 1.125 0 011.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.087.22-.128.332-.183.582-.495.644-.869l.214-1.281z" /><path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" /></svg>
                                     {:else}
                                         <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.6" stroke="currentColor" class="w-6 h-6"><path stroke-linecap="round" stroke-linejoin="round" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0" /></svg>
                                     {/if}
                                 </span>
-                                <span class="min-w-0">
-                                    <span class="block font-bold text-gray-800 truncate">{item.label}</span>
+                                <span class="min-w-0 flex-1">
+                                    <span class="flex items-center justify-between gap-1 font-bold text-gray-800">
+                                        <span class="truncate">{item.label}</span>
+                                        {#if item.badge > 0}
+                                            <span class="shrink-0 rounded-full bg-red-600 px-1.5 py-0.5 text-[10px] font-black text-white">{item.badge}</span>
+                                        {/if}
+                                    </span>
                                     <span class="block text-xs text-gray-500 mt-0.5 leading-snug">{item.note}</span>
                                 </span>
                             </button>
@@ -380,7 +407,15 @@
     {/if}
 
     {#if adminTab === 'discussion_moderation' && ['owner', 'admin'].includes(currentUser?.role)}
-        <LessonCommentModeration />
+        <LessonCommentModeration initialKind="comment" />
+    {/if}
+
+    {#if adminTab === 'chat_reports' && ['owner', 'admin'].includes(currentUser?.role)}
+        <LessonCommentModeration initialKind="chat" />
+    {/if}
+
+    {#if adminTab === 'regional_reports' && ['owner', 'admin'].includes(currentUser?.role)}
+        <RegionalReportManagement {courses} on:viewUserProfile={(e) => viewUserProfile(e.detail)} />
     {/if}
 
     {#if adminTab === 'settings'}
@@ -527,6 +562,10 @@
             {loginLogoUrl} 
             on:viewUserProfile={(e) => viewUserProfile(e.detail)} 
         />
+    {/if}
+
+    {#if adminTab === 'notifications'}
+        <Notifications {supabase} {courses} />
     {/if}
 
     <!-- User Profile Details Modal (Popup) -->

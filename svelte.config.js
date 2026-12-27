@@ -1,5 +1,8 @@
-import adapter from '@sveltejs/adapter-cloudflare';
+import cloudflareAdapter from '@sveltejs/adapter-cloudflare';
+import nodeAdapter from '@sveltejs/adapter-node';
 import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
+
+const useNodeAdapter = process.env.SVELTEKIT_ADAPTER === 'node';
 
 /** @type {import('@sveltejs/kit').Config} */
 const config = {
@@ -7,12 +10,14 @@ const config = {
 	preprocess: vitePreprocess(),
 
 	kit: {
-		adapter: adapter({
-			routes: {
-				include: ['/*'],
-				exclude: ['<all>']
-			}
-		}),
+		adapter: useNodeAdapter
+			? nodeAdapter({ out: 'build' })
+			: cloudflareAdapter({
+				routes: {
+					include: ['/*'],
+					exclude: ['<all>']
+				}
+			}),
 		csrf: {
 			trustedOrigins: ['*']
 		}

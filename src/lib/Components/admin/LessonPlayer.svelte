@@ -695,6 +695,14 @@
                 on:close={() => showDiscussion = false}
                 on:count={(event) => discussionCount = event.detail}
                 on:read={(event) => dispatch('discussionRead', event.detail)}
+                on:goToPage={(event) => {
+                    const page = Number(event.detail);
+                    if (isPdf && page >= 1 && page <= totalPages) {
+                        currentPage = page;
+                        renderPage(currentPage);
+                        showDiscussion = false;
+                    }
+                }}
             />
         {/if}
 

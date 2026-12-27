@@ -83,7 +83,7 @@ export async function GET(event) {
                 ? supabase.from('users').select('id, full_name, name_latin, avatar_url').in('id', actorIds)
                 : Promise.resolve({ data: [], error: null }),
             commentIds.length
-                ? supabase.from('lesson_comments').select('id, body, status').in('id', commentIds)
+                ? supabase.from('lesson_comments').select('id, body, status, attachment_name').in('id', commentIds)
                 : Promise.resolve({ data: [], error: null }),
             lessonIds.length
                 ? supabase.from('lessons').select('id, title').in('id', lessonIds)

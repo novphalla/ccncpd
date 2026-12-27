@@ -1,12 +1,23 @@
 <script>
     import { onMount } from 'svelte';
 
+    export let initialKind = 'comment';
+
     let reports = [];
-    let reportKind = 'comment';
+    let reportKind = initialKind === 'chat' ? 'chat' : 'comment';
     let status = 'pending';
     let loading = true;
     let busyId = null;
     let errorMessage = '';
+    let pendingCounts = { comment: 0, chat: 0 };
+
+    $: if (initialKind && (initialKind === 'chat' || initialKind === 'comment')) {
+        if (reportKind !== initialKind) {
+            reportKind = initialKind;
+            status = 'pending';
+            loadReports();
+        }
+    }
 
     const statuses = [
         { value: 'pending', label: 'កំពុងរង់ចាំ' },
@@ -24,7 +35,26 @@
         other: 'ផ្សេងៗ'
     };
 
-    onMount(loadReports);
+    onMount(() => {
+        loadReports();
+        loadPendingCounts();
+    });
+
+    async function loadPendingCounts() {
+        try {
+            const response = await fetch('/api/admin/private-chat-reports?counts_only=1', {
+                credentials: 'same-origin',
+                cache: 'no-store'
+            });
+            const payload = await response.json().catch(() => ({}));
+            if (response.ok) {
+                pendingCounts = {
+                    comment: payload.pending_comment_reports || 0,
+                    chat: payload.pending_chat_reports || 0
+                };
+            }
+        } catch {}
+    }
 
     function displayName(user) {
         return user?.full_name || user?.name_latin || 'មិនស្គាល់ឈ្មោះ';
@@ -69,7 +99,14 @@
 
     async function moderate(report, action) {
         if (busyId) return;
-        const labels = { dismiss: 'បដិសេធ report នេះ', hide: 'លាក់ comment នេះ', delete: 'លុប comment នេះ', resolve: 'កំណត់ថាបានដោះស្រាយ', block: 'Block អ្នកដែលត្រូវបាន report' };
+        const labels = {
+            dismiss: 'បដិសេធ report នេះ',
+            hide: 'លាក់ comment នេះ',
+            delete: 'លុប comment នេះ',
+            resolve: 'កំណត់ថាបានដោះស្រាយ',
+            delete_message: 'លុបសារដែលបាន report នេះ',
+            block: 'Block អ្នកដែលត្រូវបាន report'
+        };
         if (!confirm(`តើអ្នកពិតជាចង់${labels[action]}មែនទេ?`)) return;
 
         busyId = report.id;
@@ -80,7 +117,11 @@
                 method: 'PATCH',
                 headers: { 'Content-Type': 'application/json' },
                 credentials: 'same-origin',
-                body: JSON.stringify({ report_id: report.id, action })
+                body: JSON.stringify({
+                    report_id: report.id,
+                    action,
+                    delete_message: action === 'block' && Boolean(report.message_id)
+                })
             });
             const payload = await response.json().catch(() => ({}));
             if (!response.ok) throw new Error(payload.error || 'មិនអាចដោះស្រាយ report បានទេ។');
@@ -89,6 +130,7 @@
                 : action === 'dismiss'
                     ? reports.filter(item => item.id !== report.id)
                     : reports.filter(item => item.comment_id !== report.comment_id);
+            loadPendingCounts();
         } catch (error) {
             errorMessage = error.message || 'មិនអាចដោះស្រាយ report បានទេ។';
         } finally {
@@ -108,8 +150,14 @@
         </div>
 
         <div class="mt-4 flex flex-wrap gap-2 border-b border-slate-200 pb-4">
-            <button class="rounded-xl px-4 py-2 text-sm font-black {reportKind === 'comment' ? 'bg-blue-700 text-white' : 'bg-slate-100 text-slate-600'}" on:click={() => changeKind('comment')}>💬 Comment Reports</button>
-            <button class="rounded-xl px-4 py-2 text-sm font-black {reportKind === 'chat' ? 'bg-blue-700 text-white' : 'bg-slate-100 text-slate-600'}" on:click={() => changeKind('chat')}>🔒 Private Chat Reports</button>
+            <button class="inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-black {reportKind === 'comment' ? 'bg-blue-700 text-white' : 'bg-slate-100 text-slate-600'}" on:click={() => changeKind('comment')}>
+                💬 Comment Reports
+                {#if pendingCounts.comment > 0}<span class="rounded-full bg-red-500 px-2 py-0.5 text-[11px] font-black text-white">{pendingCounts.comment}</span>{/if}
+            </button>
+            <button class="inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-black {reportKind === 'chat' ? 'bg-blue-700 text-white' : 'bg-slate-100 text-slate-600'}" on:click={() => changeKind('chat')}>
+                🔒 Private Chat Reports
+                {#if pendingCounts.chat > 0}<span class="rounded-full bg-red-500 px-2 py-0.5 text-[11px] font-black text-white">{pendingCounts.chat}</span>{/if}
+            </button>
         </div>
 
         <div class="mt-4 flex flex-wrap gap-2">
@@ -158,7 +206,16 @@
                             {#if report.message}
                                 <div class="mt-3 rounded-lg border border-slate-200 bg-white p-3">
                                     <div class="text-[10px] font-bold text-slate-400">សារដែលបាន Report · {formatDate(report.message.created_at)}</div>
-                                    <p class="mt-1 whitespace-pre-wrap text-sm text-slate-700">{report.message.body}</p>
+                                    {#if report.message.deleted_at}
+                                        <p class="mt-1 text-xs italic text-slate-400">[សារនេះត្រូវបានលុបរួចហើយ]</p>
+                                    {:else}
+                                        {#if report.message.attachment_name}
+                                            <div class="mt-1 text-xs font-bold text-blue-700">📎 {report.message.attachment_name}</div>
+                                        {/if}
+                                        {#if report.message.body}
+                                            <p class="mt-1 whitespace-pre-wrap text-sm text-slate-700">{report.message.body}</p>
+                                        {/if}
+                                    {/if}
                                 </div>
                             {:else}
                                 <p class="mt-3 text-xs text-slate-500">Report លើការសន្ទនាទាំងមូល (មិនបានជ្រើសសារជាក់លាក់)។</p>
@@ -180,11 +237,12 @@
                     {/if}
 
                     {#if report.status === 'pending'}
-                        <div class="mt-4 grid grid-cols-3 gap-2">
+                        <div class="mt-4 grid {reportKind === 'chat' ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'} gap-2">
                             <button class="btn btn-sm border-slate-300 bg-white text-slate-700 hover:bg-slate-100" on:click={() => moderate(report, 'dismiss')} disabled={busyId === report.id}>បដិសេធ</button>
                             {#if reportKind === 'chat'}
                                 <button class="btn btn-sm border-emerald-600 bg-emerald-50 text-emerald-800 hover:bg-emerald-100" on:click={() => moderate(report, 'resolve')} disabled={busyId === report.id}>ដោះស្រាយ</button>
-                                <button class="btn btn-sm border-red-600 bg-red-600 text-white hover:bg-red-700" on:click={() => moderate(report, 'block')} disabled={busyId === report.id}>Block</button>
+                                <button class="btn btn-sm border-amber-500 bg-amber-50 text-amber-800 hover:bg-amber-100" on:click={() => moderate(report, 'delete_message')} disabled={busyId === report.id || !report.message_id || Boolean(report.message?.deleted_at)}>លុបសារ</button>
+                                <button class="btn btn-sm border-red-600 bg-red-600 text-white hover:bg-red-700" on:click={() => moderate(report, 'block')} disabled={busyId === report.id}>Block & លុប</button>
                             {:else}
                                 <button class="btn btn-sm border-amber-500 bg-amber-50 text-amber-800 hover:bg-amber-100" on:click={() => moderate(report, 'hide')} disabled={busyId === report.id}>លាក់</button>
                                 <button class="btn btn-sm border-red-600 bg-red-600 text-white hover:bg-red-700" on:click={() => moderate(report, 'delete')} disabled={busyId === report.id}>លុប</button>

@@ -1,0 +1,38 @@
+# Caddyfile for CCN-CPD on Contabo VPS
+# Replace {$API_DOMAIN} in docker/.env (e.g. api.ccncpd.com or ccn-api.duckdns.org)
+
+{$API_DOMAIN} {
+	encode gzip
+
+	# Allow large uploads (course materials / chat attachments)
+	request_body {
+		max_size 512MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+
+	# Reverse proxy to Supabase Envoy API Gateway (REST, Auth, Realtime WebSockets, Storage, Studio)
+	reverse_proxy api-gw:8000 {
+		header_up X-Real-IP {remote_host}
+	}
+}
+
+# Optional: Uncomment if you also host the CCN-CPD web app on this VPS (Method 2)
+# {$APP_DOMAIN} {
+# 	encode gzip
+# 	request_body {
+# 		max_size 512MB
+# 	}
+# 	header {
+# 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+# 		X-Content-Type-Options "nosniff"
+# 		-Server
+# 	}
+# 	reverse_proxy ccn-cpd:3000 {
+# 		header_up X-Real-IP {remote_host}
+# 	}
+# }

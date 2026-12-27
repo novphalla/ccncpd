@@ -1,8 +1,9 @@
-﻿import { json } from '@sveltejs/kit';
-import { PUBLIC_R2_PUBLIC_URL, PUBLIC_SUPABASE_URL, PUBLIC_SUPABASE_ANON_KEY } from '$env/static/public';
+import { json } from '@sveltejs/kit';
+import { PUBLIC_R2_PUBLIC_URL, PUBLIC_SUPABASE_ANON_KEY } from '$env/static/public';
 import { env } from '$env/dynamic/private';
 import { createClient } from '@supabase/supabase-js';
-import { getRequestUserId } from '$lib/server/requestAuth';
+import { getRequestUserId, supabaseServerUrl } from '$lib/server/requestAuth';
+import { deleteObject, hasStorage, listObjects, publicFileUrl, putObject } from '$lib/server/storage';
 
 const MAX_FILE_SIZE = 500 * 1024 * 1024; // 500 MB
 const ALLOWED_MIME_TYPES = [
@@ -28,7 +29,7 @@ async function getAuthUser(event, cfServiceKey) {
     const serviceKey = cfServiceKey || platform?.env?.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SERVICE_ROLE_KEY;
     if (serviceKey) {
         // Service role: trust UUID, verify against users table
-        const supabase = createClient(PUBLIC_SUPABASE_URL, serviceKey, {
+        const supabase = createClient(supabaseServerUrl(platform), serviceKey, {
             auth: { persistSession: false, autoRefreshToken: false }
         });
         const { data: user, error } = await supabase
@@ -44,7 +45,7 @@ async function getAuthUser(event, cfServiceKey) {
     // Fallback: use user's JWT to bypass RLS via authenticated client
     if (!authHeader?.startsWith('Bearer ')) return null;
     const token = authHeader.slice(7);
-    const supabase = createClient(PUBLIC_SUPABASE_URL, PUBLIC_SUPABASE_ANON_KEY, {
+    const supabase = createClient(supabaseServerUrl(platform), PUBLIC_SUPABASE_ANON_KEY, {
         auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
         global: { headers: { Authorization: `Bearer ${token}` } }
     });
@@ -69,8 +70,8 @@ async function getAuthUser(event, cfServiceKey) {
 }
 
 /** Anon-key fallback: verify role via public users table (no JWT needed). */
-async function getAuthUserAnon(userId) {
-    const supabase = createClient(PUBLIC_SUPABASE_URL, PUBLIC_SUPABASE_ANON_KEY, {
+async function getAuthUserAnon(userId, platform) {
+    const supabase = createClient(supabaseServerUrl(platform), PUBLIC_SUPABASE_ANON_KEY, {
         auth: { persistSession: false, autoRefreshToken: false }
     });
     const { data: user } = await supabase
@@ -84,26 +85,20 @@ async function getAuthUserAnon(userId) {
 
 export async function GET(event) {
     const { url, platform, request } = event;
-    if (!platform?.env?.BUCKET) {
-        return json({ error: 'R2 Bucket not configured' }, { status: 500 });
+    if (!hasStorage(platform)) {
+        return json({ error: 'Storage is not configured' }, { status: 500 });
     }
 
     const userId = request.headers.get('X-User-Id');
     const user = await getAuthUser(event, platform?.env?.SUPABASE_SERVICE_ROLE_KEY)
-        || (userId ? await getAuthUserAnon(userId) : null);
+        || (userId ? await getAuthUserAnon(userId, platform) : null);
     if (!user) return json({ error: 'Unauthorized' }, { status: 401 });
 
     const prefix = url.searchParams.get('prefix') || '';
     const cursor = url.searchParams.get('cursor');
     const limit = parseInt(url.searchParams.get('limit') || '50');
 
-    const options = {
-        limit,
-        prefix: prefix || undefined,
-        cursor: cursor || undefined
-    };
-
-    const listed = await platform.env.BUCKET.list(options);
+    const listed = await listObjects(platform, { limit, prefix, cursor });
 
     return json({
         objects: listed.objects,
@@ -114,8 +109,8 @@ export async function GET(event) {
 
 export async function POST(event) {
     const { request, platform } = event;
-    if (!platform?.env?.BUCKET) {
-        return json({ error: 'R2 Bucket not configured' }, { status: 500 });
+    if (!hasStorage(platform)) {
+        return json({ error: 'Storage is not configured' }, { status: 500 });
     }
 
     const formData = await request.formData();
@@ -146,19 +141,14 @@ export async function POST(event) {
         if (!anyUser) return json({ error: 'Unauthorized' }, { status: 401 });
     } else {
         const user = await getAuthUser(event, platform?.env?.SUPABASE_SERVICE_ROLE_KEY)
-            || (userId ? await getAuthUserAnon(userId) : null);
+            || (userId ? await getAuthUserAnon(userId, platform) : null);
         if (!user) return json({ error: 'Unauthorized' }, { status: 401 });
     }
 
     const fileName = `${safeFolder}/${Date.now()}_${Math.random().toString(36).substring(2, 10)}_${safeName}`;
 
-    // Upload to R2
-    await platform.env.BUCKET.put(fileName, file, {
-        httpMetadata: { contentType: file.type }
-    });
-
-    const baseUrl = PUBLIC_R2_PUBLIC_URL.replace(/\/$/, '');
-    const publicUrl = `${baseUrl}/${fileName}`;
+    await putObject(platform, fileName, file, file.type);
+    const publicUrl = publicFileUrl(platform, fileName);
 
     return json({ publicUrl });
 }
@@ -175,7 +165,7 @@ async function getAnyAuthUser(event, userId, cfServiceKey) {
     if (!authHeader?.startsWith('Bearer ')) return null;
     const token = authHeader.slice(7);
     const serviceKey = cfServiceKey || platform?.env?.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_SERVICE_ROLE_KEY;
-    const supabase = createClient(PUBLIC_SUPABASE_URL, serviceKey || PUBLIC_SUPABASE_ANON_KEY, {
+    const supabase = createClient(supabaseServerUrl(platform), serviceKey || PUBLIC_SUPABASE_ANON_KEY, {
         auth: { persistSession: false, autoRefreshToken: false }
     });
     const { data: { user: authUser }, error } = await supabase.auth.getUser(token);
@@ -185,8 +175,8 @@ async function getAnyAuthUser(event, userId, cfServiceKey) {
 
 export async function DELETE(event) {
     const { request, platform } = event;
-    if (!platform?.env?.BUCKET) {
-        return json({ error: 'R2 Bucket not configured' }, { status: 500 });
+    if (!hasStorage(platform)) {
+        return json({ error: 'Storage is not configured' }, { status: 500 });
     }
 
     let body;
@@ -203,8 +193,8 @@ export async function DELETE(event) {
 
     let key;
     if (!url.startsWith('http')) {
-        key = url;
-    } else if (url.startsWith(PUBLIC_R2_PUBLIC_URL)) {
+        key = url.replace(/^\/materials\//, '');
+    } else if (PUBLIC_R2_PUBLIC_URL && url.startsWith(PUBLIC_R2_PUBLIC_URL)) {
         key = url.substring(PUBLIC_R2_PUBLIC_URL.length + 1);
     } else {
         return json({ error: 'Unrecognized URL format for deletion' }, { status: 400 });
@@ -224,11 +214,11 @@ export async function DELETE(event) {
     } else {
         // All other files: require admin/owner
         const user = await getAuthUser(event, platform?.env?.SUPABASE_SERVICE_ROLE_KEY)
-            || (userId ? await getAuthUserAnon(userId) : null);
+            || (userId ? await getAuthUserAnon(userId, platform) : null);
         if (!user) return json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    await platform.env.BUCKET.delete(key);
+    await deleteObject(platform, key);
 
     return json({ success: true });
 }

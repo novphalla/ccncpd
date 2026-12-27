@@ -1,10 +1,18 @@
 import { json as kitJson } from '@sveltejs/kit';
 import { getRequestUserId, serviceClient } from '$lib/server/requestAuth';
 import { sendPushToUser } from '$lib/server/pushNotifications';
+import { deleteObject, getObject, hasStorage, putObject } from '$lib/server/storage';
 
 const ADMIN_ROLES = new Set(['admin', 'owner']);
 const REPORT_REASONS = new Set(['spam', 'harassment', 'privacy', 'misinformation', 'other']);
 const REACTION_TYPES = new Set(['like', 'love', 'helpful']);
+const COMMENT_IMAGE_TYPES = new Map([
+    ['image/jpeg', ['jpg', 'jpeg']],
+    ['image/png', ['png']],
+    ['image/webp', ['webp']],
+    ['image/gif', ['gif']]
+]);
+const MAX_COMMENT_IMAGE_SIZE = 5 * 1024 * 1024;
 const COMMENT_SELECT = `
     id,
     lesson_id,
@@ -20,6 +28,10 @@ const COMMENT_SELECT = `
     is_resolved,
     resolved_at,
     resolved_by,
+    attachment_key,
+    attachment_name,
+    attachment_type,
+    attachment_size,
     edited_at,
     created_at,
     updated_at,
@@ -85,9 +97,31 @@ function serverError(error) {
 
 async function requestBody(request) {
     try {
+        if ((request.headers.get('content-type') || '').includes('multipart/form-data')) {
+            const form = await request.formData();
+            return {
+                lesson_id: form.get('lesson_id'),
+                course_id: form.get('course_id'),
+                body: form.get('body'),
+                parent_id: form.get('parent_id') || null,
+                file: form.get('file')
+            };
+        }
         return await request.json();
     } catch {
         return null;
+    }
+}
+
+async function broadcastDiscussion(supabase, lessonId, eventName = 'comment_update', payload = {}) {
+    if (!lessonId) return;
+    const channel = supabase.channel(`lesson-discussion:${lessonId}`, { config: { private: false } });
+    try {
+        await channel.httpSend(eventName, payload);
+    } catch (error) {
+        console.warn('Unable to broadcast lesson discussion update:', error?.message || error);
+    } finally {
+        await supabase.removeChannel(channel).catch(() => {});
     }
 }
 
@@ -147,16 +181,25 @@ function presentComment(comment, actor, reportedIds = new Set(), reportCounts = 
     const isAdmin = ADMIN_ROLES.has(actor.role);
     const isAuthor = comment.author_id === actor.id;
     const isVisible = comment.status === 'visible';
+    const isDeleted = comment.status === 'deleted';
+    const { attachment_key, ...rest } = comment;
 
     return {
-        ...comment,
-        body: isVisible || isAdmin ? comment.body : null,
+        ...rest,
+        author: isDeleted ? null : comment.author,
+        body: isVisible || (isAdmin && !isDeleted) ? comment.body : null,
+        attachment_name: !isDeleted && (isVisible || isAdmin) ? comment.attachment_name : null,
+        attachment_type: !isDeleted && (isVisible || isAdmin) ? comment.attachment_type : null,
+        attachment_size: !isDeleted && (isVisible || isAdmin) ? comment.attachment_size : null,
+        attachment_url: !isDeleted && (isVisible || isAdmin) && attachment_key
+            ? `/api/lesson-comments?attachment_comment_id=${comment.id}`
+            : null,
         can_edit: isAuthor && isVisible,
-        can_delete: isAuthor || isAdmin,
-        can_moderate: isAdmin,
+        can_delete: (isAuthor || isAdmin) && !isDeleted,
+        can_moderate: isAdmin && !isDeleted,
         can_pin: isAdmin && isVisible && !comment.parent_id,
         can_resolve: isAdmin && isVisible && !comment.parent_id,
-        can_view_history: Boolean(comment.edited_at) && (isAuthor || isAdmin),
+        can_view_history: Boolean(comment.edited_at) && !isDeleted && (isAuthor || isAdmin),
         reported_by_me: reportedIds.has(comment.id),
         report_count: isAdmin ? (reportCounts.get(comment.id) || 0) : 0,
         reactions: reactionCounts.get(comment.id) || { like: 0, love: 0, helpful: 0 },
@@ -260,18 +303,39 @@ async function createCommentNotifications(event, supabase, actor, comment, reply
     }
 
     const actorName = actor.full_name || actor.name_latin || 'CCN-CPD member';
-    const preview = String(comment.body || '').replace(/@\[([^\]]+)\]\([^)]+\)/g, '@$1').slice(0, 120);
-    await Promise.allSettled([...recipientTypes.entries()].slice(0, 50).map(([userId, notificationType]) =>
-        sendPushToUser({
-            platform: event.platform,
-            supabase,
-            userId,
-            title: notificationType === 'mention' ? `${actorName} mentioned you` : `${actorName} commented`,
-            body: preview,
-            url: pushUrl(comment),
-            tag: `lesson-comment-${comment.id}`
-        })
-    ));
+    const preview = String(comment.body || '').replace(/@\[([^\]]+)\]\([^)]+\)/g, '@$1').slice(0, 120)
+        || (comment.attachment_name ? '📷 បានភ្ជាប់រូបភាព' : '');
+    await Promise.allSettled([
+        broadcastUserNotifications(supabase, [...recipientTypes.keys()], {
+            comment_id: comment.id,
+            lesson_id: comment.lesson_id
+        }),
+        ...[...recipientTypes.entries()].slice(0, 50).map(([userId, notificationType]) =>
+            sendPushToUser({
+                platform: event.platform,
+                supabase,
+                userId,
+                title: notificationType === 'mention' ? `${actorName} mentioned you` : `${actorName} commented`,
+                body: preview,
+                url: pushUrl(comment),
+                tag: `lesson-comment-${comment.id}`
+            })
+        )
+    ]);
+}
+
+async function broadcastUserNotifications(supabase, userIds, payload = {}) {
+    const targets = [...new Set(userIds)].slice(0, 25);
+    await Promise.allSettled(targets.map(async (uid) => {
+        const channel = supabase.channel(`lesson-notifications:${uid}`, { config: { private: false } });
+        try {
+            await channel.httpSend('notify', payload);
+        } catch {
+            // Best-effort realtime notification wakeup.
+        } finally {
+            await supabase.removeChannel(channel).catch(() => {});
+        }
+    }));
 }
 
 export async function GET(event) {
@@ -281,6 +345,35 @@ export async function GET(event) {
 
         const actor = await requireActor(event, supabase);
         if (!actor) return json({ error: 'Unauthorized' }, { status: 401 });
+
+        const attachmentCommentId = event.url.searchParams.get('attachment_comment_id');
+        if (attachmentCommentId !== null) {
+            if (!validUuid(attachmentCommentId)) return new Response('Invalid attachment', { status: 400 });
+            if (!hasStorage(event.platform)) return new Response('Storage unavailable', { status: 503 });
+            const { data: comment, error: commentError } = await supabase
+                .from('lesson_comments')
+                .select('id, lesson_id, course_id, status, attachment_key, attachment_name, attachment_type')
+                .eq('id', attachmentCommentId)
+                .maybeSingle();
+            if (commentError) return new Response('Unable to load attachment', { status: 500 });
+            if (!comment || comment.status === 'deleted' || !comment.attachment_key) {
+                return new Response('Attachment not found', { status: 404 });
+            }
+            if (comment.status !== 'visible' && !ADMIN_ROLES.has(actor.role)) {
+                return new Response('Attachment not found', { status: 404 });
+            }
+            const access = await requireLessonAccess(supabase, actor, comment.lesson_id, comment.course_id);
+            if (access.error || access.dbError) return new Response('Forbidden', { status: 403 });
+            const object = await getObject(event.platform, comment.attachment_key);
+            if (!object) return new Response('Attachment not found', { status: 404 });
+            const headers = new Headers();
+            object.writeHttpMetadata?.(headers);
+            headers.set('Content-Type', comment.attachment_type || headers.get('Content-Type') || 'image/jpeg');
+            headers.set('Cache-Control', 'private, max-age=300');
+            headers.set('X-Content-Type-Options', 'nosniff');
+            if (object.etag) headers.set('ETag', object.etag);
+            return new Response(object.body, { headers });
+        }
 
         const historyCommentId = event.url.searchParams.get('history_comment_id');
         if (historyCommentId !== null) {
@@ -598,6 +691,7 @@ export async function POST(event) {
 
             const summary = await loadReactionSummary(supabase, [comment.id], actor.id);
             if (summary.error) return dbError(summary.error);
+            await broadcastDiscussion(supabase, comment.lesson_id, 'comment_update', { comment_id: comment.id, type: 'reaction' });
             return json({
                 comment_id: comment.id,
                 reactions: summary.counts.get(comment.id) || { like: 0, love: 0, helpful: 0 },
@@ -627,11 +721,15 @@ export async function POST(event) {
         const lessonId = body.lesson_id;
         const courseId = body.course_id;
         const commentBody = cleanBody(body.body);
+        const file = body.file && typeof body.file === 'object' && typeof body.file.arrayBuffer === 'function' ? body.file : null;
         let parentId = body.parent_id || null;
         let replyToId = null;
 
-        if (commentBody.length < 1 || commentBody.length > 2000) {
+        if (!file && (commentBody.length < 1 || commentBody.length > 2000)) {
             return json({ error: 'Comment must contain between 1 and 2000 characters' }, { status: 400 });
+        }
+        if (commentBody.length > 2000) {
+            return json({ error: 'Comment must contain at most 2000 characters' }, { status: 400 });
         }
         if (parentId && !validUuid(parentId)) {
             return json({ error: 'Invalid parent_id' }, { status: 400 });
@@ -676,7 +774,7 @@ export async function POST(event) {
         if (latest && Date.now() - new Date(latest.created_at).getTime() < 2_000) {
             return json({ error: 'Please wait before posting more comments' }, { status: 429 });
         }
-        if ((recentComments || []).some(item => cleanBody(item.body).toLocaleLowerCase() === commentBody.toLocaleLowerCase())) {
+        if (commentBody && (recentComments || []).some(item => cleanBody(item.body).toLocaleLowerCase() === commentBody.toLocaleLowerCase())) {
             return json({ error: 'Duplicate comment' }, { status: 409 });
         }
         if ((commentBody.match(/https?:\/\//gi) || []).length > 3) {
@@ -705,6 +803,29 @@ export async function POST(event) {
             validMentionIds = (mentionedUsers || []).map(user => user.id);
         }
 
+        let attachment = {};
+        let uploadedKey = null;
+        if (file) {
+            if (!hasStorage(event.platform)) return json({ error: 'Image storage is unavailable' }, { status: 503 });
+            if (file.size < 1 || file.size > MAX_COMMENT_IMAGE_SIZE) {
+                return json({ error: 'Image must be 5MB or smaller' }, { status: 400 });
+            }
+            const ext = String(file.name || '').split('.').pop()?.toLowerCase() || '';
+            const allowedExts = COMMENT_IMAGE_TYPES.get(file.type);
+            if (!allowedExts?.includes(ext)) {
+                return json({ error: 'Only JPG, PNG, WEBP, and GIF images are allowed' }, { status: 400 });
+            }
+            const safeName = String(file.name || `image.${ext}`).replace(/[^a-zA-Z0-9._-]/g, '_').slice(-100);
+            uploadedKey = `lesson-comments/${access.lesson.id}/${actor.id}/${crypto.randomUUID()}-${safeName}`;
+            await putObject(event.platform, uploadedKey, file, file.type);
+            attachment = {
+                attachment_key: uploadedKey,
+                attachment_name: safeName,
+                attachment_type: file.type,
+                attachment_size: file.size
+            };
+        }
+
         const { data: comment, error } = await supabase
             .from('lesson_comments')
             .insert({
@@ -713,12 +834,17 @@ export async function POST(event) {
                 author_id: actor.id,
                 parent_id: parentId,
                 reply_to_id: replyToId,
-                body: commentBody
+                body: commentBody,
+                ...attachment
             })
             .select(COMMENT_SELECT)
             .single();
 
-        if (error) return dbError(error);
+        if (error) {
+            if (uploadedKey) await deleteObject(event.platform, uploadedKey).catch(() => {});
+            return dbError(error);
+        }
+        uploadedKey = null;
         if (validMentionIds.length) {
             const { error: mentionInsertError } = await supabase.from('lesson_comment_mentions').insert(
                 validMentionIds.map(mentionedUserId => ({ comment_id: comment.id, mentioned_user_id: mentionedUserId }))
@@ -731,7 +857,10 @@ export async function POST(event) {
             course_id: access.course.id
         }, { onConflict: 'user_id,lesson_id' });
         if (subscriptionError) console.warn('Unable to auto-follow lesson discussion:', subscriptionError.message);
-        await createCommentNotifications(event, supabase, actor, comment, parentAuthorId, validMentionIds);
+        await Promise.allSettled([
+            createCommentNotifications(event, supabase, actor, comment, parentAuthorId, validMentionIds),
+            broadcastDiscussion(supabase, access.lesson.id, 'comment_update', { comment_id: comment.id, type: 'create' })
+        ]);
         return json({ comment: presentComment(comment, actor) }, { status: 201 });
     } catch (error) {
         return serverError(error);
@@ -777,7 +906,8 @@ export async function PATCH(event) {
                 .single();
             if (error) return dbError(error);
             await writeModerationLog(supabase, actor, pinned ? 'lesson_comment_pinned' : 'lesson_comment_unpinned', existing.id);
-            return json({ comment: presentComment(comment, actor) });
+            await broadcastDiscussion(supabase, comment.lesson_id, 'comment_update', { comment_id: comment.id, type: 'edit' });
+        return json({ comment: presentComment(comment, actor) });
         }
 
         if (body.action === 'resolve') {
@@ -810,17 +940,24 @@ export async function PATCH(event) {
                     created_at: new Date().toISOString()
                 }, { onConflict: 'user_id,comment_id' });
                 if (notificationError) console.warn('Unable to create resolved notification:', notificationError.message);
-                await sendPushToUser({
-                    platform: event.platform,
-                    supabase,
-                    userId: existing.author_id,
-                    title: 'Your lesson question was resolved',
-                    body: existing.body.slice(0, 120),
-                    url: pushUrl(existing),
-                    tag: `lesson-comment-${existing.id}`
-                });
+                await Promise.allSettled([
+                    broadcastUserNotifications(supabase, [existing.author_id], {
+                        comment_id: existing.id,
+                        lesson_id: existing.lesson_id
+                    }),
+                    sendPushToUser({
+                        platform: event.platform,
+                        supabase,
+                        userId: existing.author_id,
+                        title: 'Your lesson question was resolved',
+                        body: existing.body.slice(0, 120) || (existing.attachment_name ? '📷 បានភ្ជាប់រូបភាព' : ''),
+                        url: pushUrl(existing),
+                        tag: `lesson-comment-${existing.id}`
+                    })
+                ]);
             }
-            return json({ comment: presentComment(comment, actor) });
+            await broadcastDiscussion(supabase, comment.lesson_id, 'comment_update', { comment_id: comment.id, type: 'edit' });
+        return json({ comment: presentComment(comment, actor) });
         }
 
         if (body.action === 'moderate') {
@@ -855,7 +992,8 @@ export async function PATCH(event) {
                 .eq('comment_id', existing.id)
                 .eq('status', 'pending');
             await writeModerationLog(supabase, actor, `lesson_comment_${status}`, existing.id);
-            return json({ comment: presentComment(comment, actor) });
+            await broadcastDiscussion(supabase, comment.lesson_id, 'comment_update', { comment_id: comment.id, type: 'edit' });
+        return json({ comment: presentComment(comment, actor) });
         }
 
         if (existing.author_id !== actor.id || existing.status !== 'visible') {
@@ -901,6 +1039,7 @@ export async function PATCH(event) {
                 if (mentionError) console.warn('Unable to refresh comment mentions:', mentionError.message);
             }
         }
+        await broadcastDiscussion(supabase, comment.lesson_id, 'comment_update', { comment_id: comment.id, type: 'edit' });
         return json({ comment: presentComment(comment, actor) });
     } catch (error) {
         return serverError(error);
@@ -935,12 +1074,20 @@ export async function DELETE(event) {
                 is_pinned: false,
                 pinned_at: null,
                 pinned_by: null,
+                attachment_key: null,
+                attachment_name: null,
+                attachment_type: null,
+                attachment_size: null,
                 moderated_at: isAdmin ? new Date().toISOString() : null,
                 moderated_by: isAdmin ? actor.id : null
             })
             .eq('id', existing.id);
 
         if (error) return dbError(error);
+        if (existing.attachment_key && hasStorage(event.platform)) {
+            await deleteObject(event.platform, existing.attachment_key).catch(() => {});
+        }
+        await broadcastDiscussion(supabase, existing.lesson_id, 'comment_update', { comment_id: existing.id, type: 'delete' });
         if (isAdmin && existing.author_id !== actor.id) {
             await supabase
                 .from('lesson_comment_reports')

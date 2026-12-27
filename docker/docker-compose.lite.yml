@@ -1,0 +1,54 @@
+# Lightweight override for CCN-CPD:
+# - Moves heavy/unused services (studio, meta, supavisor, functions, imgproxy) into profile "full"
+#   so normal `docker compose up -d` only runs core services (~580 MB RAM instead of ~1.45 GB).
+# - Increases healthcheck intervals (30s-60s) to reduce idle CPU usage.
+#
+# To temporarily open Studio when needed:
+#   docker compose --profile full up -d studio meta
+
+services:
+  studio:
+    profiles: ["full"]
+
+  meta:
+    profiles: ["full"]
+
+  supavisor:
+    profiles: ["full"]
+
+  functions:
+    profiles: ["full"]
+
+  imgproxy:
+    profiles: ["full"]
+
+  storage:
+    depends_on: !override
+      db:
+        condition: service_healthy
+    environment:
+      ENABLE_IMAGE_TRANSFORMATION: "false"
+    healthcheck:
+      interval: 30s
+
+  db:
+    healthcheck:
+      interval: 30s
+      start_period: 120s
+      retries: 20
+
+  auth:
+    healthcheck:
+      interval: 30s
+
+  rest:
+    healthcheck:
+      interval: 30s
+
+  api-gw:
+    healthcheck:
+      interval: 30s
+
+  realtime:
+    healthcheck:
+      interval: 60s

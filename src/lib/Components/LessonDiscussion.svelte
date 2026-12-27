@@ -4,14 +4,19 @@
         AlertCircleIcon,
         BellIcon,
         BellOffIcon,
+        ChevronDownIcon,
+        ChevronUpIcon,
         FlagIcon,
+        ImagePlusIcon,
         LoaderCircleIcon,
         MessageCircleIcon,
         RefreshCwIcon,
         SearchIcon,
         SendIcon,
+        SparklesIcon,
         XIcon
     } from 'lucide-svelte';
+    import { supabase } from '$lib/supabaseClient';
     import LessonCommentItem from './LessonCommentItem.svelte';
 
     export let lesson;
@@ -48,6 +53,35 @@
     let historyTarget = null;
     let historyEntries = [];
     let historyLoading = false;
+    let copiedNotice = '';
+    let selectedFile = null;
+    let selectedFilePreview = '';
+    let fileInput;
+    let previewImageUrl = '';
+    let expandedThreads = new Set();
+    let aiDrafting = false;
+    let realtimeChannel;
+    let subscribedLessonId = null;
+
+    $: isStaff = ['admin', 'owner'].includes(currentUser?.role);
+    $: if (selectedFile) {
+        if (selectedFilePreview) URL.revokeObjectURL(selectedFilePreview);
+        selectedFilePreview = URL.createObjectURL(selectedFile);
+    } else if (selectedFilePreview) {
+        URL.revokeObjectURL(selectedFilePreview);
+        selectedFilePreview = '';
+    }
+    $: if (typeof window !== 'undefined' && lesson?.id && lesson.id !== 'fallback' && lesson.id !== subscribedLessonId) {
+        connectDiscussionRealtime(lesson.id);
+    }
+
+    const filterChips = [
+        { id: 'all', label: 'ទាំងអស់' },
+        { id: 'pinned', label: 'Pin' },
+        { id: 'resolved', label: 'ដោះស្រាយរួច' },
+        { id: 'instructor', label: 'គ្រូបង្រៀន' },
+        { id: 'mine', label: 'របស់ខ្ញុំ' }
+    ];
 
     $: topLevelComments = comments.filter(comment => !comment.parent_id);
     $: filteredComments = topLevelComments
@@ -61,7 +95,7 @@
     }
 
     function repliesFor(commentId) {
-        return comments.filter(comment => comment.parent_id === commentId);
+        return comments.filter(comment => comment.parent_id === commentId && comment.status !== 'deleted');
     }
 
     function commentMatchesSearch(comment) {
@@ -77,7 +111,9 @@
     }
 
     function threadMatches(comment) {
-        const thread = [comment, ...repliesFor(comment.id)];
+        const activeReplies = repliesFor(comment.id);
+        if (comment.status === 'deleted' && activeReplies.length === 0) return false;
+        const thread = [comment, ...activeReplies];
         if (!thread.some(commentMatchesSearch)) return false;
         if (commentFilter === 'pinned') return comment.is_pinned;
         if (commentFilter === 'resolved') return comment.is_resolved;
@@ -198,29 +234,136 @@
         }
     }
 
+    function clearSelectedFile() {
+        selectedFile = null;
+        if (fileInput) fileInput.value = '';
+    }
+
+    function chooseCommentImage(file) {
+        if (!file) return;
+        const allowed = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+        if (!allowed.has(file.type)) {
+            errorMessage = 'អនុញ្ញាតតែរូបភាព JPG, PNG, WEBP និង GIF ប៉ុណ្ណោះ។';
+            return;
+        }
+        if (file.size > 5 * 1024 * 1024) {
+            errorMessage = 'រូបភាពត្រូវមានទំហំមិនលើស 5MB។';
+            return;
+        }
+        selectedFile = file;
+        errorMessage = '';
+    }
+
+    function handlePaste(event) {
+        const items = event.clipboardData?.items || [];
+        for (const item of items) {
+            if (item.type?.startsWith('image/')) {
+                const file = item.getAsFile();
+                if (file) {
+                    event.preventDefault();
+                    chooseCommentImage(file);
+                    break;
+                }
+            }
+        }
+    }
+
+    function toggleExpandThread(commentId) {
+        const next = new Set(expandedThreads);
+        if (next.has(commentId)) next.delete(commentId);
+        else next.add(commentId);
+        expandedThreads = next;
+    }
+
+    function connectDiscussionRealtime(lessonId) {
+        cleanupDiscussionRealtime();
+        if (!supabase || !lessonId) return;
+        subscribedLessonId = lessonId;
+        realtimeChannel = supabase
+            .channel(`lesson-discussion:${lessonId}`, { config: { private: false, broadcast: { self: false } } })
+            .on('broadcast', { event: 'comment_update' }, () => {
+                if (!submitting && !actionBusy) loadComments(false);
+            })
+            .subscribe();
+    }
+
+    function cleanupDiscussionRealtime() {
+        if (realtimeChannel && supabase) {
+            supabase.removeChannel(realtimeChannel).catch(() => {});
+        }
+        realtimeChannel = null;
+        subscribedLessonId = null;
+    }
+
+    async function draftWithAi() {
+        if (!isStaff || aiDrafting) return;
+        aiDrafting = true;
+        errorMessage = '';
+        try {
+            const question = replyTo?.body
+                ? `សិស្សសួរអំពីមេរៀន "${lesson?.title || ''}" ថា៖ "${replyTo.body}"។ សូមជួយព្រាងចម្លើយខ្លី ច្បាស់ និងសមរម្យជាភាសាខ្មែរ សម្រាប់គ្រូបង្រៀនឆ្លើយតប។`
+                : `សូមជួយសរសេរចំណុចសង្ខេបឬសារលើកទឹកចិត្តខ្លីសម្រាប់សិស្សអំពីមេរៀន "${lesson?.title || ''}" ជាភាសាខ្មែរ។`;
+            const response = await fetch('/api/ai', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ prompt: question })
+            });
+            const payload = await response.json().catch(() => ({}));
+            if (!response.ok || !payload.text) throw new Error(payload.error || 'មិនអាចបង្កើតចម្លើយ AI បានទេ។');
+            composer = payload.text.trim().slice(0, 2000);
+            await tick();
+            composerElement?.focus();
+        } catch (error) {
+            errorMessage = error.message || 'មិនអាចបង្កើតចម្លើយ AI បានទេ។';
+        } finally {
+            aiDrafting = false;
+        }
+    }
+
     async function submitComment() {
         const body = composer.trim();
-        if (!body || submitting || !lesson?.id || !course?.id) return;
+        if ((!body && !selectedFile) || submitting || !lesson?.id || !course?.id) return;
         submitting = true;
         errorMessage = '';
 
         try {
-            const response = await fetch('/api/lesson-comments', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'same-origin',
-                body: JSON.stringify({
-                    lesson_id: lesson.id,
-                    course_id: course.id,
-                    body,
-                    parent_id: replyTo?.id || null
-                })
-            });
+            let response;
+            if (selectedFile) {
+                const form = new FormData();
+                form.append('lesson_id', lesson.id);
+                form.append('course_id', course.id);
+                form.append('body', body);
+                if (replyTo?.id) form.append('parent_id', replyTo.id);
+                form.append('file', selectedFile);
+                response = await fetch('/api/lesson-comments', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    body: form
+                });
+            } else {
+                response = await fetch('/api/lesson-comments', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'same-origin',
+                    body: JSON.stringify({
+                        lesson_id: lesson.id,
+                        course_id: course.id,
+                        body,
+                        parent_id: replyTo?.id || null
+                    })
+                });
+            }
             const payload = await response.json().catch(() => ({}));
             if (!response.ok) throw new Error(apiError(payload, 'មិនអាចផ្ញើមតិបានទេ។'));
             comments = [...comments, payload.comment];
+            if (replyTo?.id) {
+                const next = new Set(expandedThreads);
+                next.add(replyTo.id);
+                expandedThreads = next;
+            }
             composer = '';
             replyTo = null;
+            clearSelectedFile();
             dispatch('count', comments.filter(comment => comment.status === 'visible').length);
         } catch (error) {
             errorMessage = error.message || 'មិនអាចផ្ញើមតិបានទេ។';
@@ -405,6 +548,8 @@
         const link = `${window.location.origin}/?${params.toString()}`;
         try {
             await navigator.clipboard.writeText(link);
+            copiedNotice = 'បានចម្លងតំណ Comment រួចហើយ';
+            setTimeout(() => { copiedNotice = ''; }, 2500);
         } catch {
             prompt('ចម្លងតំណ Comment:', link);
         }
@@ -514,188 +659,326 @@
     onDestroy(() => {
         clearInterval(refreshTimer);
         clearTimeout(mentionTimer);
+        if (selectedFilePreview) URL.revokeObjectURL(selectedFilePreview);
+        cleanupDiscussionRealtime();
         document.removeEventListener('visibilitychange', refreshWhenVisible);
     });
 </script>
 
 <aside
-    class="discussion-panel absolute inset-y-0 right-0 z-50 flex w-[min(94vw,410px)] flex-col"
+    class="absolute inset-y-0 right-0 z-50 flex w-[min(96vw,430px)] flex-col bg-slate-50 text-slate-800 shadow-2xl border-l border-slate-200/80"
     aria-label="ការពិភាក្សាមេរៀន"
     on:touchstart|stopPropagation
     on:touchmove|stopPropagation
     on:touchend|stopPropagation
 >
-    <header class="discussion-header">
+    <header class="flex shrink-0 items-center justify-between gap-3 bg-gradient-to-r from-teal-700 via-teal-600 to-emerald-600 px-4 py-3 text-white shadow-sm">
         <div class="flex min-w-0 items-center gap-2.5">
-            <span class="header-icon"><MessageCircleIcon size={20} /></span>
+            <span class="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-white/15 backdrop-blur-sm">
+                <MessageCircleIcon size={19} />
+            </span>
             <div class="min-w-0">
-                <h2>ការពិភាក្សាមេរៀន</h2>
-                <p class="truncate">{lesson?.title || ''}</p>
+                <div class="flex items-center gap-2">
+                    <h2 class="text-sm font-extrabold tracking-tight">ការពិភាក្សាមេរៀន</h2>
+                    {#if topLevelComments.length > 0}
+                        <span class="rounded-full bg-white/20 px-2 py-0.5 text-[10px] font-extrabold">{topLevelComments.length}</span>
+                    {/if}
+                </div>
+                <p class="truncate text-[11px] text-teal-100">{lesson?.title || ''}</p>
             </div>
         </div>
-        <div class="flex items-center gap-1">
-            <button class:active={subscribed} class="icon-button" on:click={toggleSubscription} disabled={actionBusy} aria-label={subscribed ? 'ឈប់តាមដានការពិភាក្សា' : 'តាមដានការពិភាក្សា'} title={subscribed ? 'កំពុងតាមដាន' : 'តាមដាន និងទទួលការជូនដំណឹង'}>
-                {#if subscribed}<BellIcon size={17} />{:else}<BellOffIcon size={17} />{/if}
+        <div class="flex shrink-0 items-center gap-1">
+            <button
+                class="grid h-8 w-8 place-items-center rounded-full transition {subscribed ? 'bg-white text-teal-700 shadow-sm' : 'bg-white/15 text-white hover:bg-white/25'}"
+                on:click={toggleSubscription}
+                disabled={actionBusy}
+                aria-label={subscribed ? 'ឈប់តាមដានការពិភាក្សា' : 'តាមដានការពិភាក្សា'}
+                title={subscribed ? 'កំពុងតាមដាន' : 'តាមដាន និងទទួលការជូនដំណឹង'}
+            >
+                {#if subscribed}<BellIcon size={15} />{:else}<BellOffIcon size={15} />{/if}
             </button>
-            <button class="icon-button" on:click={() => loadComments(false)} disabled={refreshing} aria-label="ផ្ទុកមតិឡើងវិញ" title="ផ្ទុកឡើងវិញ">
-                <RefreshCwIcon size={17} class={refreshing ? 'animate-spin' : ''} />
+            <button
+                class="grid h-8 w-8 place-items-center rounded-full bg-white/15 text-white transition hover:bg-white/25 disabled:opacity-50"
+                on:click={() => loadComments(false)}
+                disabled={refreshing}
+                aria-label="ផ្ទុកមតិឡើងវិញ"
+                title="ផ្ទុកឡើងវិញ"
+            >
+                <RefreshCwIcon size={15} class={refreshing ? 'animate-spin' : ''} />
             </button>
-            <button class="icon-button" on:click={() => dispatch('close')} aria-label="បិទការពិភាក្សា" title="បិទ">
-                <XIcon size={19} />
+            <button
+                class="grid h-8 w-8 place-items-center rounded-full bg-white/15 text-white transition hover:bg-white/25"
+                on:click={() => dispatch('close')}
+                aria-label="បិទការពិភាក្សា"
+                title="បិទ"
+            >
+                <XIcon size={17} />
             </button>
         </div>
     </header>
 
-    <div class="composer-wrap">
-        {#if replyTo}
-            <div class="replying-to">
-                <span>កំពុងឆ្លើយតប <strong>{replyTo.author?.full_name || replyTo.author?.name_latin || 'សមាជិក'}</strong></span>
-                <button on:click={() => replyTo = null} aria-label="បោះបង់ការឆ្លើយតប"><XIcon size={14} /></button>
-            </div>
-        {/if}
-        <textarea
-            bind:this={composerElement}
-            bind:value={composer}
-            maxlength="2000"
-            rows="3"
-            placeholder="សរសេរមតិអំពីមេរៀននេះ..."
-            aria-label="សរសេរមតិ"
-            on:input={handleComposerInput}
-            on:keydown={(event) => {
-                if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') submitComment();
-            }}
-        ></textarea>
-        {#if mentionLoading || mentionSuggestions.length}
-            <div class="mention-menu">
-                {#if mentionLoading}
-                    <span class="mention-loading"><LoaderCircleIcon class="animate-spin" size={14} /> កំពុងស្វែងរក...</span>
-                {:else}
-                    {#each mentionSuggestions as user (user.id)}
-                        <button on:click={() => selectMention(user)}>
-                            <span>{(user.full_name || user.name_latin || 'សមាជិក').slice(0, 2)}</span>
-                            <strong>{user.full_name || user.name_latin || 'សមាជិក'}</strong>
-                        </button>
-                    {/each}
+    <div class="shrink-0 space-y-2 border-b border-slate-200/80 bg-white px-3.5 py-2.5">
+        <div class="flex items-center gap-2">
+            <label class="flex min-w-0 flex-1 items-center gap-2 rounded-full bg-slate-100 px-3 py-1.5 text-slate-500 focus-within:bg-white focus-within:ring-2 focus-within:ring-teal-500/25">
+                <SearchIcon size={14} class="shrink-0" />
+                <input
+                    bind:value={searchTerm}
+                    placeholder="ស្វែងរកមតិ ឬឈ្មោះ..."
+                    aria-label="ស្វែងរក comment"
+                    class="min-w-0 flex-1 border-0 bg-transparent text-xs text-slate-800 outline-none placeholder:text-slate-400"
+                />
+                {#if searchTerm}
+                    <button class="text-slate-400 hover:text-slate-600" on:click={() => searchTerm = ''} aria-label="សម្អាតការស្វែងរក">
+                        <XIcon size={13} />
+                    </button>
                 {/if}
-            </div>
-        {/if}
-        <div class="composer-footer">
-            <span>{composer.length}/2000</span>
-            <button on:click={submitComment} disabled={!composer.trim() || submitting}>
-                {#if submitting}<LoaderCircleIcon class="animate-spin" size={16} />{:else}<SendIcon size={16} />{/if}
-                ផ្ញើ
-            </button>
+            </label>
+            <select
+                bind:value={sortMode}
+                aria-label="តម្រៀប comment"
+                class="shrink-0 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold text-slate-600 outline-none focus:border-teal-500"
+            >
+                <option value="newest">ថ្មីមុន</option>
+                <option value="oldest">ចាស់មុន</option>
+                <option value="popular">ពេញនិយម</option>
+            </select>
+        </div>
+
+        <div class="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar">
+            {#each filterChips as chip (chip.id)}
+                <button
+                    class="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold transition {commentFilter === chip.id
+                        ? 'bg-teal-600 text-white shadow-sm'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70'}"
+                    on:click={() => commentFilter = chip.id}
+                >
+                    {chip.label}
+                </button>
+            {/each}
         </div>
     </div>
 
     {#if errorMessage}
-        <div class="error-banner">
-            <AlertCircleIcon size={17} />
-            <span>{errorMessage}</span>
+        <div class="mx-3 mt-2.5 flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+            <AlertCircleIcon size={15} class="shrink-0" />
+            <span class="min-w-0 flex-1">{errorMessage}</span>
             <button on:click={() => errorMessage = ''} aria-label="បិទសារ"><XIcon size={14} /></button>
         </div>
     {/if}
 
-    <div class="comment-tools">
-        <label class="search-box">
-            <SearchIcon size={15} />
-            <input bind:value={searchTerm} placeholder="ស្វែងរក comment ឬឈ្មោះ..." aria-label="ស្វែងរក comment" />
-            {#if searchTerm}<button on:click={() => searchTerm = ''} aria-label="សម្អាតការស្វែងរក">×</button>{/if}
-        </label>
-        <div class="filter-row">
-            <select bind:value={commentFilter} aria-label="តម្រង comment">
-                <option value="all">Comment ទាំងអស់</option>
-                <option value="pinned">Pinned Answer</option>
-                <option value="resolved">បានដោះស្រាយ</option>
-                <option value="instructor">Instructor</option>
-                <option value="mine">Comment របស់ខ្ញុំ</option>
-            </select>
-            <select bind:value={sortMode} aria-label="តម្រៀប comment">
-                <option value="newest">ថ្មីមុន</option>
-                <option value="oldest">ចាស់មុន</option>
-                <option value="popular">Reaction ច្រើន</option>
-            </select>
+    {#if copiedNotice}
+        <div class="mx-3 mt-2.5 rounded-xl border border-teal-200 bg-teal-50 px-3 py-1.5 text-center text-xs font-bold text-teal-700">
+            {copiedNotice}
         </div>
-    </div>
+    {/if}
 
-    <div class="discussion-list">
+    <div class="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3 py-3">
         {#if loading}
-            <div class="empty-state"><LoaderCircleIcon class="animate-spin" size={24} /><span>កំពុងផ្ទុកមតិ...</span></div>
+            <div class="flex min-h-48 flex-col items-center justify-center gap-2 text-xs text-slate-400">
+                <LoaderCircleIcon class="animate-spin text-teal-600" size={24} />
+                <span>កំពុងផ្ទុកមតិ...</span>
+            </div>
         {:else if filteredComments.length === 0}
-            <div class="empty-state">
-                <MessageCircleIcon size={32} />
-                <strong>{topLevelComments.length === 0 ? 'មិនទាន់មានមតិ' : 'រកមិនឃើញ comment'}</strong>
-                <span>{topLevelComments.length === 0 ? 'ចាប់ផ្ដើមការពិភាក្សាអំពីមេរៀននេះ។' : 'សូមប្ដូរពាក្យស្វែងរក ឬតម្រង។'}</span>
+            <div class="flex min-h-52 flex-col items-center justify-center gap-1.5 text-center text-slate-400">
+                <span class="grid h-12 w-12 place-items-center rounded-2xl bg-teal-50 text-teal-600">
+                    <MessageCircleIcon size={24} />
+                </span>
+                <strong class="mt-1 text-sm text-slate-700">{topLevelComments.length === 0 ? 'មិនទាន់មានការពិភាក្សា' : 'រកមិនឃើញមតិ'}</strong>
+                <span class="max-w-xs text-xs">{topLevelComments.length === 0 ? 'សរសេរសំណួរ ឬមតិដំបូងអំពីមេរៀននេះនៅខាងក្រោម។' : 'សូមប្ដូរពាក្យស្វែងរក ឬតម្រងផ្សេង។'}</span>
             </div>
         {:else}
             {#each filteredComments as comment (comment.id)}
-                <div data-comment-id={comment.id} class:focused-comment={focusCommentId === comment.id}>
-                    <LessonCommentItem
-                        {comment}
-                        on:reply={beginReply}
-                        on:edit={editComment}
-                        on:delete={deleteComment}
-                        on:report={beginReport}
-                        on:moderate={moderateComment}
-                        on:reaction={reactToComment}
-                        on:pin={pinComment}
-                        on:resolve={resolveComment}
-                        on:copylink={copyCommentLink}
-                        on:history={showEditHistory}
-                    />
-                </div>
-                {#each repliesFor(comment.id) as reply (reply.id)}
-                    <div data-comment-id={reply.id} class:focused-comment={focusCommentId === reply.id}>
+                {@const allReplies = repliesFor(comment.id)}
+                {@const isExpanded = expandedThreads.has(comment.id) || allReplies.length <= 2 || Boolean(focusCommentId && allReplies.some(r => r.id === focusCommentId))}
+                {@const visibleReplies = isExpanded ? allReplies : allReplies.slice(0, 1)}
+                <div class="space-y-2">
+                    <div data-comment-id={comment.id} class:focused-comment={focusCommentId === comment.id}>
                         <LessonCommentItem
-                            comment={reply}
-                            depth={1}
+                            {comment}
                             on:reply={beginReply}
                             on:edit={editComment}
                             on:delete={deleteComment}
                             on:report={beginReport}
                             on:moderate={moderateComment}
                             on:reaction={reactToComment}
+                            on:pin={pinComment}
+                            on:resolve={resolveComment}
                             on:copylink={copyCommentLink}
                             on:history={showEditHistory}
+                            on:previewImage={(e) => previewImageUrl = e.detail}
+                            on:goToPage={(e) => dispatch('goToPage', e.detail)}
                         />
                     </div>
-                {/each}
+                    {#each visibleReplies as reply (reply.id)}
+                        <div data-comment-id={reply.id} class:focused-comment={focusCommentId === reply.id}>
+                            <LessonCommentItem
+                                comment={reply}
+                                depth={1}
+                                on:reply={beginReply}
+                                on:edit={editComment}
+                                on:delete={deleteComment}
+                                on:report={beginReport}
+                                on:moderate={moderateComment}
+                                on:reaction={reactToComment}
+                                on:copylink={copyCommentLink}
+                                on:history={showEditHistory}
+                                on:previewImage={(e) => previewImageUrl = e.detail}
+                                on:goToPage={(e) => dispatch('goToPage', e.detail)}
+                            />
+                        </div>
+                    {/each}
+                    {#if allReplies.length > 2}
+                        <button
+                            class="ml-7 inline-flex items-center gap-1 rounded-full bg-teal-50 px-3 py-1 text-[11px] font-bold text-teal-700 hover:bg-teal-100"
+                            on:click={() => toggleExpandThread(comment.id)}
+                        >
+                            {#if isExpanded}
+                                <ChevronUpIcon size={13} /> បង្រួមចម្លើយ
+                            {:else}
+                                <ChevronDownIcon size={13} /> មើលចម្លើយ {allReplies.length - 1} ទៀត
+                            {/if}
+                        </button>
+                    {/if}
+                </div>
             {/each}
             {#if hasMore && !searchTerm && commentFilter === 'all'}
-                <button class="load-more" on:click={() => loadComments(false, true)} disabled={loadingMore}>
-                    {#if loadingMore}<LoaderCircleIcon class="animate-spin" size={16} />{/if}
-                    បង្ហាញ Comment ចាស់បន្ថែម ({Math.max(0, totalThreads - topLevelComments.length)})
-                </button>
+                <div class="pt-1 text-center">
+                    <button
+                        class="inline-flex items-center gap-1.5 rounded-full border border-teal-200 bg-white px-4 py-1.5 text-xs font-bold text-teal-700 shadow-sm transition hover:bg-teal-50 disabled:opacity-60"
+                        on:click={() => loadComments(false, true)}
+                        disabled={loadingMore}
+                    >
+                        {#if loadingMore}<LoaderCircleIcon class="animate-spin" size={14} />{/if}
+                        បង្ហាញមតិចាស់បន្ថែម ({Math.max(0, totalThreads - topLevelComments.length)})
+                    </button>
+                </div>
             {/if}
         {/if}
     </div>
 
-    <footer class="safety-note">
-        សូមកុំបង្ហោះព័ត៌មានអត្តសញ្ញាណ ឬទិន្នន័យឯកជនរបស់អ្នកជំងឺ។
-    </footer>
+    <div class="relative shrink-0 border-t border-slate-200 bg-white px-3 pb-2.5 pt-2">
+        {#if mentionLoading || mentionSuggestions.length}
+            <div class="absolute bottom-full left-3 right-3 mb-1.5 max-h-44 overflow-y-auto rounded-2xl border border-slate-200 bg-white shadow-xl">
+                {#if mentionLoading}
+                    <div class="flex items-center gap-2 p-2.5 text-xs text-slate-500">
+                        <LoaderCircleIcon class="animate-spin text-teal-600" size={14} /> កំពុងស្វែងរក...
+                    </div>
+                {:else}
+                    {#each mentionSuggestions as user (user.id)}
+                        <button
+                            class="flex w-full items-center gap-2.5 border-b border-slate-100 px-3 py-2 text-left text-xs text-slate-700 last:border-b-0 hover:bg-teal-50"
+                            on:click={() => selectMention(user)}
+                        >
+                            <span class="grid h-7 w-7 place-items-center rounded-full bg-teal-100 text-[10px] font-extrabold text-teal-700">
+                                {(user.full_name || user.name_latin || 'សមាជិក').slice(0, 2)}
+                            </span>
+                            <strong class="font-bold">{user.full_name || user.name_latin || 'សមាជិក'}</strong>
+                        </button>
+                    {/each}
+                {/if}
+            </div>
+        {/if}
+
+        {#if replyTo}
+            <div class="mb-2 flex items-center justify-between gap-2 rounded-xl border-l-4 border-teal-500 bg-teal-50/80 px-3 py-1.5 text-xs text-teal-800">
+                <span class="truncate">កំពុងឆ្លើយតប <strong>{replyTo.author?.full_name || replyTo.author?.name_latin || 'សមាជិក'}</strong></span>
+                <button class="rounded-full p-0.5 hover:bg-teal-100" on:click={() => replyTo = null} aria-label="បោះបង់ការឆ្លើយតប">
+                    <XIcon size={14} />
+                </button>
+            </div>
+        {/if}
+
+        {#if selectedFile}
+            <div class="mb-2 flex items-center gap-2.5 rounded-xl border border-teal-200 bg-teal-50/60 px-3 py-1.5 text-xs text-teal-900">
+                {#if selectedFilePreview}
+                    <img src={selectedFilePreview} alt="" class="h-10 w-10 shrink-0 rounded-lg object-cover" />
+                {/if}
+                <span class="min-w-0 flex-1 truncate font-semibold">{selectedFile.name}</span>
+                <button class="grid h-6 w-6 place-items-center rounded-full hover:bg-teal-100" on:click={clearSelectedFile} aria-label="លុបរូបភាព">
+                    <XIcon size={14} />
+                </button>
+            </div>
+        {/if}
+
+        <div class="flex items-end gap-1.5">
+            <label class="grid h-10 w-10 shrink-0 cursor-pointer place-items-center rounded-full bg-slate-100 text-slate-600 transition hover:bg-teal-50 hover:text-teal-700" title="ភ្ជាប់រូបភាព / Screenshot">
+                <ImagePlusIcon size={18} />
+                <input bind:this={fileInput} type="file" class="hidden" accept=".jpg,.jpeg,.png,.webp,.gif" on:change={(e) => chooseCommentImage(e.currentTarget.files?.[0])} />
+            </label>
+            {#if isStaff}
+                <button
+                    type="button"
+                    class="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-amber-50 text-amber-600 transition hover:bg-amber-100 disabled:opacity-50"
+                    on:click={draftWithAi}
+                    disabled={aiDrafting}
+                    title="AI ជួយព្រាងចម្លើយ"
+                    aria-label="AI ជួយព្រាងចម្លើយ"
+                >
+                    {#if aiDrafting}<LoaderCircleIcon class="animate-spin" size={17} />{:else}<SparklesIcon size={17} />{/if}
+                </button>
+            {/if}
+            <textarea
+                bind:this={composerElement}
+                bind:value={composer}
+                maxlength="2000"
+                rows={composer.includes('\n') || composer.length > 55 ? 3 : 1}
+                placeholder="សរសេរមតិ, @mention, ឬ Paste រូបភាព..."
+                aria-label="សរសេរមតិ"
+                on:input={handleComposerInput}
+                on:paste={handlePaste}
+                on:keydown={(event) => {
+                    if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') submitComment();
+                }}
+                class="max-h-28 min-h-10 flex-1 resize-none rounded-2xl border border-slate-200 bg-slate-100/90 px-3.5 py-2 text-[13px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-teal-500 focus:bg-white focus:ring-2 focus:ring-teal-500/15"
+            ></textarea>
+            <button
+                class="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-gradient-to-br from-teal-600 to-emerald-600 text-white shadow-sm transition hover:brightness-105 active:scale-95 disabled:cursor-not-allowed disabled:opacity-45"
+                on:click={submitComment}
+                disabled={(!composer.trim() && !selectedFile) || submitting}
+                aria-label="ផ្ញើមតិ"
+                title="ផ្ញើ"
+            >
+                {#if submitting}<LoaderCircleIcon class="animate-spin" size={17} />{:else}<SendIcon size={17} />{/if}
+            </button>
+        </div>
+
+        <div class="mt-1.5 flex items-center justify-between gap-2 px-1 text-[10px] text-slate-400">
+            <span class="truncate">សូមកុំបង្ហោះទិន្នន័យឯកជនអ្នកជំងឺ</span>
+            {#if composer.length > 1500}<span class="font-bold">{composer.length}/2000</span>{/if}
+        </div>
+    </div>
 </aside>
 
+{#if previewImageUrl}
+    <div class="fixed inset-0 z-[120] grid place-items-center bg-slate-950/85 p-4" role="presentation" on:click={() => previewImageUrl = ''}>
+        <button class="absolute right-4 top-4 grid h-10 w-10 place-items-center rounded-full bg-white/15 text-white hover:bg-white/25" on:click={() => previewImageUrl = ''} aria-label="បិទរូបភាព">
+            <XIcon size={20} />
+        </button>
+        <img src={previewImageUrl} alt="រូបភាពក្នុង Comment" class="max-h-[88vh] max-w-full rounded-2xl object-contain shadow-2xl" on:click|stopPropagation />
+    </div>
+{/if}
+
 {#if reportTarget}
-    <div class="report-modal-backdrop" role="presentation" on:click|self={() => reportTarget = null}>
-        <dialog open class="report-modal" aria-labelledby="report-title">
+    <div class="fixed inset-0 z-[90] grid place-items-center bg-slate-950/55 p-4" role="presentation" on:click|self={() => reportTarget = null}>
+        <dialog open class="static w-full max-w-md rounded-2xl border-0 bg-white p-5 text-slate-800 shadow-2xl" aria-labelledby="report-title">
             <div class="flex items-center justify-between gap-3">
-                <h3 id="report-title"><FlagIcon size={18} /> រាយការណ៍មតិ</h3>
-                <button class="icon-button" on:click={() => reportTarget = null} aria-label="បិទ"><XIcon size={18} /></button>
+                <h3 id="report-title" class="flex items-center gap-2 text-base font-extrabold"><FlagIcon size={17} class="text-orange-600" /> រាយការណ៍មតិ</h3>
+                <button class="grid h-8 w-8 place-items-center rounded-full bg-slate-100 text-slate-600 hover:bg-slate-200" on:click={() => reportTarget = null} aria-label="បិទ"><XIcon size={16} /></button>
             </div>
-            <label for="report-reason">មូលហេតុ</label>
-            <select id="report-reason" bind:value={reportReason}>
+            <label for="report-reason" class="mt-3 block text-xs font-bold text-slate-600">មូលហេតុ</label>
+            <select id="report-reason" bind:value={reportReason} class="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm outline-none focus:border-teal-500">
                 <option value="spam">Spam ឬការផ្សាយពាណិជ្ជកម្ម</option>
                 <option value="harassment">ការរំខាន ឬប្រមាថ</option>
                 <option value="privacy">បង្ហាញព័ត៌មានឯកជន/អ្នកជំងឺ</option>
                 <option value="misinformation">ព័ត៌មានមិនត្រឹមត្រូវ</option>
                 <option value="other">ផ្សេងៗ</option>
             </select>
-            <label for="report-details">ព័ត៌មានបន្ថែម (មិនបង្ខំ)</label>
-            <textarea id="report-details" bind:value={reportDetails} maxlength="500" rows="3"></textarea>
-            <div class="flex justify-end gap-2 pt-1">
-                <button class="modal-button" on:click={() => reportTarget = null}>បោះបង់</button>
-                <button class="modal-button danger" on:click={submitReport} disabled={actionBusy}>
-                    {#if actionBusy}<LoaderCircleIcon class="animate-spin" size={15} />{/if}
+            <label for="report-details" class="mt-3 block text-xs font-bold text-slate-600">ព័ត៌មានបន្ថែម (មិនបង្ខំ)</label>
+            <textarea id="report-details" bind:value={reportDetails} maxlength="500" rows="3" class="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 p-2.5 text-sm outline-none focus:border-teal-500"></textarea>
+            <div class="mt-4 flex justify-end gap-2">
+                <button class="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-50" on:click={() => reportTarget = null}>បោះបង់</button>
+                <button class="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-4 py-2 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50" on:click={submitReport} disabled={actionBusy}>
+                    {#if actionBusy}<LoaderCircleIcon class="animate-spin" size={14} />{/if}
                     រាយការណ៍
                 </button>
             </div>
@@ -704,23 +987,23 @@
 {/if}
 
 {#if historyTarget}
-    <div class="report-modal-backdrop" role="presentation" on:click|self={() => historyTarget = null}>
-        <dialog open class="report-modal history-modal" aria-labelledby="history-title">
+    <div class="fixed inset-0 z-[90] grid place-items-center bg-slate-950/55 p-4" role="presentation" on:click|self={() => historyTarget = null}>
+        <dialog open class="static max-h-[80vh] w-full max-w-md overflow-y-auto rounded-2xl border-0 bg-white p-5 text-slate-800 shadow-2xl" aria-labelledby="history-title">
             <div class="flex items-center justify-between gap-3">
-                <h3 id="history-title">ប្រវត្តិកែ Comment</h3>
-                <button class="icon-button" on:click={() => historyTarget = null} aria-label="បិទ"><XIcon size={18} /></button>
+                <h3 id="history-title" class="text-base font-extrabold">ប្រវត្តិកែ Comment</h3>
+                <button class="grid h-8 w-8 place-items-center rounded-full bg-slate-100 text-slate-600 hover:bg-slate-200" on:click={() => historyTarget = null} aria-label="បិទ"><XIcon size={16} /></button>
             </div>
             {#if historyLoading}
-                <div class="history-empty"><LoaderCircleIcon class="animate-spin" size={20} /> កំពុងផ្ទុក...</div>
+                <div class="flex min-h-24 items-center justify-center gap-2 text-xs text-slate-500"><LoaderCircleIcon class="animate-spin text-teal-600" size={18} /> កំពុងផ្ទុក...</div>
             {:else if historyEntries.length === 0}
-                <div class="history-empty">មិនមានប្រវត្តិកែទេ។</div>
+                <div class="flex min-h-24 items-center justify-center text-xs text-slate-400">មិនមានប្រវត្តិកែទេ។</div>
             {:else}
-                <div class="history-list">
+                <div class="mt-3 space-y-2.5">
                     {#each historyEntries as entry (entry.id)}
-                        <section>
-                            <time datetime={entry.edited_at}>{formatHistoryDate(entry.edited_at)}</time>
-                            <div><small>មុនកែ</small><p>{entry.previous_body}</p></div>
-                            <div><small>ក្រោយកែ</small><p>{entry.new_body}</p></div>
+                        <section class="rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+                            <time datetime={entry.edited_at} class="text-[11px] font-bold text-slate-500">{formatHistoryDate(entry.edited_at)}</time>
+                            <div class="mt-2"><small class="text-[10px] font-extrabold text-slate-500">មុនកែ</small><p class="mt-0.5 whitespace-pre-wrap break-words text-xs text-slate-600">{entry.previous_body}</p></div>
+                            <div class="mt-2"><small class="text-[10px] font-extrabold text-teal-700">ក្រោយកែ</small><p class="mt-0.5 whitespace-pre-wrap break-words text-xs text-slate-800">{entry.new_body}</p></div>
                         </section>
                     {/each}
                 </div>
@@ -730,120 +1013,14 @@
 {/if}
 
 <style>
-    .discussion-panel {
-        background: #ffffff;
-        color: #17212b;
-        border-left: 1px solid #d7e0e8;
-        box-shadow: -12px 0 32px rgba(15, 23, 42, 0.16);
+    .focused-comment {
+        border-radius: 1rem;
+        animation: comment-focus 2.5s ease-out;
     }
-
-    .discussion-header {
-        min-height: 66px;
-        flex: 0 0 auto;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 0.75rem;
-        padding: 0.7rem 0.85rem;
-        border-bottom: 1px solid #e2e8f0;
-    }
-
-    .discussion-header h2 { font-size: 0.95rem; font-weight: 800; color: #17212b; }
-    .discussion-header p { margin-top: 0.1rem; color: #64748b; font-size: 0.7rem; }
-    .header-icon { width: 2.2rem; height: 2.2rem; border-radius: 0.65rem; display: grid; place-items: center; background: #ccfbf1; color: #0f766e; }
-
-    .icon-button {
-        width: 2.15rem;
-        height: 2.15rem;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        border: 1px solid #e2e8f0;
-        border-radius: 0.55rem;
-        background: #f8fafc;
-        color: #475569;
-    }
-    .icon-button:hover:not(:disabled) { background: #f1f5f9; color: #0f766e; }
-    .icon-button.active { border-color: #5eead4; background: #ccfbf1; color: #0f766e; }
-    .icon-button:disabled { opacity: 0.55; }
-
-    .composer-wrap { flex: 0 0 auto; padding: 0.75rem; background: #f8fafc; border-bottom: 1px solid #e2e8f0; }
-    .composer-wrap textarea {
-        width: 100%;
-        resize: vertical;
-        border: 1px solid #cbd5e1;
-        border-radius: 0.7rem;
-        background: #fff;
-        color: #17212b;
-        padding: 0.65rem 0.75rem;
-        font-size: 0.8rem;
-        line-height: 1.5;
-        outline: none;
-    }
-    .composer-wrap textarea:focus { border-color: #0d9488; box-shadow: 0 0 0 3px rgba(13, 148, 136, 0.12); }
-    .mention-menu { margin-top: 0.3rem; max-height: 11rem; overflow-y: auto; border: 1px solid #cbd5e1; border-radius: 0.6rem; background: #fff; box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12); }
-    .mention-menu button { width: 100%; display: flex; align-items: center; gap: 0.5rem; border: 0; border-bottom: 1px solid #f1f5f9; background: #fff; color: #334155; padding: 0.5rem; text-align: left; font-size: 0.72rem; }
-    .mention-menu button:hover { background: #f0fdfa; }
-    .mention-menu button span { width: 1.7rem; height: 1.7rem; display: grid; place-items: center; border-radius: 999px; background: #ccfbf1; color: #0f766e; font-size: 0.6rem; font-weight: 800; }
-    .mention-loading { display: flex; align-items: center; gap: 0.35rem; padding: 0.55rem; color: #64748b; font-size: 0.7rem; }
-
-    .replying-to { margin-bottom: 0.45rem; display: flex; justify-content: space-between; gap: 0.5rem; border-radius: 0.5rem; background: #ecfdf5; color: #047857; padding: 0.4rem 0.55rem; font-size: 0.7rem; }
-    .replying-to button { border: 0; background: transparent; color: inherit; }
-
-    .composer-footer { margin-top: 0.4rem; display: flex; align-items: center; justify-content: space-between; }
-    .composer-footer > span { color: #94a3b8; font-size: 0.65rem; }
-    .composer-footer button {
-        display: inline-flex;
-        align-items: center;
-        gap: 0.35rem;
-        border: 0;
-        border-radius: 0.55rem;
-        background: #0f766e;
-        color: #fff;
-        padding: 0.5rem 0.85rem;
-        font-size: 0.75rem;
-        font-weight: 800;
-    }
-    .composer-footer button:disabled { cursor: not-allowed; opacity: 0.5; }
-
-    .error-banner { margin: 0.6rem 0.75rem 0; display: flex; align-items: center; gap: 0.45rem; border: 1px solid #fecaca; border-radius: 0.55rem; background: #fef2f2; color: #b91c1c; padding: 0.5rem 0.6rem; font-size: 0.72rem; }
-    .error-banner span { min-width: 0; flex: 1; }
-    .error-banner button { border: 0; background: transparent; color: inherit; }
-
-    .comment-tools { flex: 0 0 auto; display: grid; gap: 0.45rem; border-bottom: 1px solid #e2e8f0; background: #fff; padding: 0.6rem 0.75rem; }
-    .search-box { display: flex; align-items: center; gap: 0.4rem; border: 1px solid #cbd5e1; border-radius: 0.6rem; padding: 0.42rem 0.55rem; color: #64748b; }
-    .search-box:focus-within { border-color: #0d9488; box-shadow: 0 0 0 2px rgba(13, 148, 136, 0.1); }
-    .search-box input { min-width: 0; flex: 1; border: 0; outline: 0; background: transparent; color: #17212b; font-size: 0.72rem; }
-    .search-box button { border: 0; background: transparent; color: #94a3b8; font-size: 1rem; }
-    .filter-row { display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem; }
-    .filter-row select { min-width: 0; border: 1px solid #e2e8f0; border-radius: 0.5rem; background: #f8fafc; color: #475569; padding: 0.38rem 0.45rem; font-size: 0.68rem; font-weight: 700; }
-
-    .discussion-list { min-height: 0; flex: 1 1 auto; overflow-y: auto; padding: 0 0.8rem; }
-    .focused-comment { border-radius: 0.75rem; animation: comment-focus 2.5s ease-out; }
     @keyframes comment-focus {
         0%, 35% { background: #fef3c7; box-shadow: 0 0 0 3px #f59e0b; }
         100% { background: transparent; box-shadow: 0 0 0 0 transparent; }
     }
-    .empty-state { min-height: 12rem; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.4rem; color: #94a3b8; text-align: center; font-size: 0.75rem; }
-    .empty-state strong { color: #475569; font-size: 0.85rem; }
-    .load-more { margin: 0.75rem auto; display: flex; align-items: center; gap: 0.35rem; border: 1px solid #99f6e4; border-radius: 0.55rem; background: #f0fdfa; color: #0f766e; padding: 0.5rem 0.75rem; font-size: 0.7rem; font-weight: 800; }
-    .load-more:disabled { opacity: 0.6; }
-    .safety-note { flex: 0 0 auto; border-top: 1px solid #e2e8f0; background: #fffbeb; color: #92400e; padding: 0.55rem 0.75rem; font-size: 0.66rem; line-height: 1.45; }
-
-    .report-modal-backdrop { position: fixed; inset: 0; z-index: 90; display: grid; place-items: center; padding: 1rem; background: rgba(15, 23, 42, 0.55); }
-    .report-modal { position: static; width: min(100%, 420px); border: 0; border-radius: 0.85rem; background: #fff; color: #17212b; padding: 1rem; box-shadow: 0 24px 64px rgba(15, 23, 42, 0.28); }
-    .report-modal h3 { display: flex; align-items: center; gap: 0.4rem; font-size: 0.95rem; font-weight: 800; }
-    .report-modal label { display: block; margin-top: 0.75rem; margin-bottom: 0.25rem; color: #475569; font-size: 0.72rem; font-weight: 700; }
-    .report-modal select, .report-modal textarea { width: 100%; border: 1px solid #cbd5e1; border-radius: 0.55rem; background: #fff; color: #17212b; padding: 0.55rem; font-size: 0.78rem; }
-    .modal-button { display: inline-flex; align-items: center; gap: 0.3rem; border: 1px solid #cbd5e1; border-radius: 0.5rem; background: #fff; color: #475569; padding: 0.45rem 0.7rem; font-size: 0.72rem; font-weight: 800; }
-    .modal-button.danger { border-color: #dc2626; background: #dc2626; color: #fff; }
-    .modal-button:disabled { opacity: 0.55; }
-    .history-modal { max-height: min(80vh, 680px); overflow-y: auto; }
-    .history-empty { min-height: 6rem; display: flex; align-items: center; justify-content: center; gap: 0.35rem; color: #64748b; font-size: 0.75rem; }
-    .history-list { margin-top: 0.75rem; display: grid; gap: 0.65rem; }
-    .history-list section { border: 1px solid #e2e8f0; border-radius: 0.65rem; padding: 0.65rem; }
-    .history-list time { color: #64748b; font-size: 0.65rem; font-weight: 700; }
-    .history-list div { margin-top: 0.45rem; }
-    .history-list small { color: #0f766e; font-size: 0.62rem; font-weight: 800; }
-    .history-list p { margin-top: 0.15rem; white-space: pre-wrap; overflow-wrap: anywhere; color: #334155; font-size: 0.72rem; line-height: 1.5; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
 </style>

@@ -1,0 +1,49 @@
+services:
+  db:
+    healthcheck:
+      start_period: 120s
+      retries: 20
+
+  supavisor:
+    ports: !override
+      - "${SUPAVISOR_HOST_PORT:-5435}:5432"
+      - "${POOLER_PROXY_PORT_TRANSACTION:-6545}:6543"
+
+  ccn-cpd:
+    container_name: ccn-cpd-app
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        PUBLIC_SUPABASE_URL: ${SUPABASE_PUBLIC_URL:-http://localhost:8010}
+        PUBLIC_SUPABASE_ANON_KEY: ${ANON_KEY}
+        PUBLIC_R2_PUBLIC_URL: ${PUBLIC_R2_PUBLIC_URL:-https://pub-e777109627c14b1cae763475813e7d65.r2.dev}
+        PUBLIC_VAPID_PUBLIC_KEY: ${PUBLIC_VAPID_PUBLIC_KEY:-}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      api-gw:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      PORT: 3000
+      ORIGIN: ${APP_ORIGIN:-http://localhost:3000}
+      PROTOCOL_HEADER: x-forwarded-proto
+      HOST_HEADER: x-forwarded-host
+      BODY_SIZE_LIMIT: "536870912"
+      LOCAL_STORAGE_DIR: /app/storage-data
+      SUPABASE_INTERNAL_URL: http://api-gw:8000
+      SUPABASE_SERVICE_ROLE_KEY: ${SERVICE_ROLE_KEY}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      TELEGRAM_WEBHOOK_SECRET: ${TELEGRAM_WEBHOOK_SECRET:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      VAPID_PUBLIC_KEY: ${PUBLIC_VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${VAPID_SUBJECT:-mailto:novphalla1208@gmail.com}
+    volumes:
+      - ./volumes/ccn-storage:/app/storage-data

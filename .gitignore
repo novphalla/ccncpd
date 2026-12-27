@@ -13,6 +13,17 @@ node_modules
 /test_db.js
 /check_cols.sql
 
+# Local database backups & storage exports
+*.backup
+*.backup.gz
+*.storage
+*.storage.zip
+/backups/
+/docker/volumes/
+/docker/.env
+.env.docker
+ccn-cpd-vps-bundle*.tar.gz
+
 # OS
 .DS_Store
 Thumbs.db

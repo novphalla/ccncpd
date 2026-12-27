@@ -3,7 +3,7 @@
     import { onMount, getContext } from 'svelte';
     import { goto } from '$app/navigation';
     import { createQuery } from '@tanstack/svelte-query';
-    import AdminDashboard from '$lib/Components/admin/Admindashboard.svelte';
+    import AdminDashboard from '$lib/Components/admin/AdminDashboard.svelte';
 
     const currentUser = getContext('currentUser');
     const supabase = getContext('supabase');
